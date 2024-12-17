@@ -5,10 +5,10 @@ const process = std.process;
 const mem = std.mem;
 
 pub const LogLevel = enum {
-    debug,
     info,
     warn,
     err,
+    debug,
 };
 
 pub const ServerStats = struct {
@@ -192,6 +192,7 @@ pub const HttpServer = struct {
         connections: []?std.net.Server.Connection,
         mutex: Thread.Mutex,
         used: usize,
+        total_dropped: std.atomic.Value(usize),
 
         fn init(allocator: std.mem.Allocator, size: u16) !ConnectionQueue {
             const connections = try allocator.alloc(?std.net.Server.Connection, size);
@@ -200,6 +201,7 @@ pub const HttpServer = struct {
                 .connections = connections,
                 .mutex = .{},
                 .used = 0,
+                .total_dropped = std.atomic.Value(usize).init(0),
             };
         }
 
@@ -223,6 +225,7 @@ pub const HttpServer = struct {
             defer self.mutex.unlock();
 
             if (self.used >= self.connections.len) {
+                _ = self.total_dropped.fetchAdd(1, .monotonic);
                 return error.QueueFull;
             }
 
@@ -371,6 +374,10 @@ pub const HttpServer = struct {
     }
 
     fn acceptConnections(self: *HttpServer) !void {
+        var backoff_time: u64 = 0;
+        const max_backoff = 50 * std.time.ns_per_ms;
+        const base_backoff = 1 * std.time.ns_per_ms;
+
         accept_loop: while (!self.shutdown_requested.load(.acquire)) {
             // Check shutdown frequently
             if (self.shutdown_requested.load(.acquire)) {
@@ -380,6 +387,18 @@ pub const HttpServer = struct {
             // Check if socket is closed
             if (self.socket_closed.load(.acquire)) {
                 break :accept_loop;
+            }
+
+            // Check queue capacity and apply backoff if needed
+            self.queue.mutex.lock();
+            const queue_usage = @as(f64, @floatFromInt(self.queue.used)) / @as(f64, @floatFromInt(self.queue.connections.len));
+            self.queue.mutex.unlock();
+
+            if (queue_usage > 0.8) { // Start backing off at 80% capacity
+                backoff_time = @min(backoff_time + base_backoff, max_backoff);
+                std.time.sleep(backoff_time);
+            } else if (queue_usage < 0.5) { // Reset backoff when queue is less than 50% full
+                backoff_time = 0;
             }
 
             // Use non-blocking accept with timeout
@@ -432,7 +451,11 @@ pub const HttpServer = struct {
 
             _ = self.stats.active_connections.fetchAdd(1, .monotonic);
             self.queue.push(conn) catch {
-                // self.logFmt(.warn, "Queue full, dropping connection: {s}", .{@errorName(err)});
+                self.logFmt(.warn, "Queue full ({d}/{d}), dropping connection (backoff: {d}ms)", .{
+                    self.queue.used,
+                    self.queue.connections.len,
+                    backoff_time / std.time.ns_per_ms,
+                });
                 conn.stream.close();
                 _ = self.stats.active_connections.fetchSub(1, .monotonic);
                 continue :accept_loop;
@@ -652,6 +675,7 @@ pub const HttpServer = struct {
         const green = "\x1B[32m";
         const yellow = "\x1B[33m";
         const blue = "\x1B[34m";
+        const red = "\x1B[31m";
 
         while (!server.shutdown_requested.load(.acquire)) {
             const metrics = getMetrics(server);
@@ -666,6 +690,7 @@ pub const HttpServer = struct {
             server.queue.mutex.lock();
             const queue_used = server.queue.used;
             const queue_size = server.queue.connections.len;
+            const total_dropped = server.queue.total_dropped.load(.monotonic);
             server.queue.mutex.unlock();
 
             try std.io.getStdOut().writer().print(
@@ -675,6 +700,7 @@ pub const HttpServer = struct {
                     "├─ " ++ blue ++ "Connections: {d} active" ++ reset_color ++ "\n" ++
                     "├─ " ++ yellow ++ "Requests: {d} total ({d:.1}% success)" ++ reset_color ++ "\n" ++
                     "├─ " ++ "Queue: {d}/{d} used ({d:.1}% full)" ++ "\n" ++
+                    "├─ " ++ red ++ "Dropped: {d} connections" ++ reset_color ++ "\n" ++
                     "└─ " ++ "Memory:\n" ++
                     "    ├─ Total Allocated: {:.2}MB\n" ++
                     "    └─ Avg Request Memory: {:.2}KB\n",
@@ -686,6 +712,7 @@ pub const HttpServer = struct {
                     queue_used,
                     queue_size,
                     @as(f64, @floatFromInt(queue_used)) / @as(f64, @floatFromInt(queue_size)) * 100.0,
+                    total_dropped,
                     @as(f64, @floatFromInt(total_bytes)) / 1024.0 / 1024.0,
                     avg_request_memory / 1024.0,
                 },

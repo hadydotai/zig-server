@@ -135,6 +135,8 @@ pub fn main() !void {
         .not_found_handler = handleNotFound,
         .log_level = .info,
         .debug_metrics = true,
+        .max_connections = 128,
+        .queue_size = 256,
     });
     defer {
         std.debug.print("\nInitiating server shutdown...\n", .{});
