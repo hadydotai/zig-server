@@ -29,6 +29,7 @@ pub const ServerStats = struct {
     bytes_sent: std.atomic.Value(u64),
     bytes_received: std.atomic.Value(u64),
     total_request_memory: std.atomic.Value(usize),
+    base_memory: std.atomic.Value(usize),
 };
 
 pub const PathParam = union(enum) {
@@ -300,6 +301,9 @@ pub const HttpServer = struct {
         @memset(joined, false);
         errdefer allocator.free(joined);
 
+        // Record base memory after all initial allocations
+        const base_memory = gpa_ptr.total_requested_bytes;
+
         return Self{
             .address = config.address,
             .max_connections = config.max_connections,
@@ -315,6 +319,7 @@ pub const HttpServer = struct {
                 .bytes_sent = std.atomic.Value(u64).init(0),
                 .bytes_received = std.atomic.Value(u64).init(0),
                 .total_request_memory = std.atomic.Value(usize).init(0),
+                .base_memory = std.atomic.Value(usize).init(base_memory),
             },
             .log_level = config.log_level,
             .shutdown_requested = std.atomic.Value(bool).init(false),
@@ -692,6 +697,8 @@ pub const HttpServer = struct {
         while (!server.shutdown_requested.load(.acquire)) {
             const metrics = getMetrics(server);
             const total_bytes = server.gpa.total_requested_bytes;
+            const base_memory = server.stats.base_memory.load(.monotonic);
+            const request_memory = total_bytes - base_memory;
             const total_requests = metrics.total_requests;
             const avg_request_memory = if (total_requests > 0)
                 @as(f64, @floatFromInt(metrics.total_request_memory)) / @as(f64, @floatFromInt(total_requests))
@@ -714,7 +721,8 @@ pub const HttpServer = struct {
                     "├─ " ++ "Queue: {d}/{d} used ({d:.1}% full)" ++ "\n" ++
                     "├─ " ++ red ++ "Dropped: {d} connections" ++ reset_color ++ "\n" ++
                     "└─ " ++ "Memory:\n" ++
-                    "    ├─ Total Allocated: {:.2}MB\n" ++
+                    "    ├─ Base Allocated: {:.2}MB\n" ++
+                    "    ├─ Request Memory: {:.2}MB\n" ++
                     "    └─ Avg Request Memory: {:.2}KB\n",
                 .{
                     metrics.uptime_seconds,
@@ -725,7 +733,8 @@ pub const HttpServer = struct {
                     queue_size,
                     @as(f64, @floatFromInt(queue_used)) / @as(f64, @floatFromInt(queue_size)) * 100.0,
                     total_dropped,
-                    @as(f64, @floatFromInt(total_bytes)) / 1024.0 / 1024.0,
+                    @as(f64, @floatFromInt(base_memory)) / 1024.0 / 1024.0,
+                    @as(f64, @floatFromInt(request_memory)) / 1024.0 / 1024.0,
                     avg_request_memory / 1024.0,
                 },
             );
@@ -736,6 +745,7 @@ pub const HttpServer = struct {
                 std.time.sleep(100 * std.time.ns_per_ms);
             }
         }
+        std.debug.print("Metrics thread exiting\n", .{});
     }
 };
 
