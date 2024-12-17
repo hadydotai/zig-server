@@ -417,10 +417,79 @@ fn HandlerFn(comptime Params: type) type {
     return *const fn (*std.http.Server.Request, *RequestContext, Params) anyerror!void;
 }
 
+const ParamError = error{
+    InvalidType,
+    InvalidValue,
+};
+
+pub const ParamErrorInfo = struct {
+    expected: []const u8,
+    received: []const u8,
+};
+
+// Thread-local storage for the last error info
+threadlocal var last_param_error: ?ParamErrorInfo = null;
+
+fn parseParam(comptime T: type, value: []const u8) ParamError!T {
+    switch (@typeInfo(T)) {
+        .int => return std.fmt.parseInt(T, value, 10) catch {
+            last_param_error = ParamErrorInfo{
+                .expected = @typeName(T),
+                .received = @typeName(@TypeOf(value)),
+            };
+            return error.InvalidType;
+        },
+        .float => return std.fmt.parseFloat(T, value) catch {
+            last_param_error = ParamErrorInfo{
+                .expected = @typeName(T),
+                .received = @typeName(@TypeOf(value)),
+            };
+            return error.InvalidType;
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .Slice and ptr.child == u8) {
+                return value;
+            }
+            last_param_error = ParamErrorInfo{
+                .expected = "a list of bytes",
+                .received = @typeName(@TypeOf(value)),
+            };
+            return error.InvalidType;
+        },
+        else => {
+            last_param_error = ParamErrorInfo{
+                .expected = @typeName(T),
+                .received = @typeName(@TypeOf(value)),
+            };
+            return error.InvalidType;
+        },
+    }
+}
+
 fn makeWrappedHandler(comptime Params: type, comptime pattern: []const u8, comptime handler: HandlerFn(Params)) type {
     return struct {
         pub fn wrapped(request: *std.http.Server.Request, req_ctx: *RequestContext) anyerror!void {
-            const params = try buildParams(Params, pattern, request.head.target);
+            const params = buildParams(Params, pattern, request.head.target) catch |err| {
+                switch (err) {
+                    error.InvalidType, error.InvalidValue => {
+                        if (last_param_error) |info| {
+                            const msg = std.fmt.allocPrint(
+                                req_ctx.arena.allocator(),
+                                "Invalid parameter - expected: {s}, received: {s}\n",
+                                .{ info.expected, info.received },
+                            ) catch "couldn't parse parameter";
+
+                            try request.respond(msg, .{
+                                .status = .bad_request,
+                                .keep_alive = request.head.keep_alive,
+                            });
+                            return;
+                        }
+                    },
+                    else => return err,
+                }
+                return err;
+            };
             try handler(request, req_ctx, params);
         }
     };
@@ -457,20 +526,6 @@ pub fn Handler(comptime Params: type, comptime pattern: []const u8) type {
             };
         }
     };
-}
-
-fn parseParam(comptime T: type, value: []const u8) !T {
-    switch (@typeInfo(T)) {
-        .int => return std.fmt.parseInt(T, value, 10),
-        .float => return std.fmt.parseFloat(T, value),
-        .pointer => |ptr| {
-            if (ptr.size == .Slice and ptr.child == u8) {
-                return value;
-            }
-            @compileError("Unsupported pointer type");
-        },
-        else => @compileError("Unsupported parameter type"),
-    }
 }
 
 pub fn buildParams(comptime Params: type, pattern: []const u8, path: []const u8) !Params {
