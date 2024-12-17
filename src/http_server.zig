@@ -224,6 +224,14 @@ pub const HttpServer = struct {
     }
 
     pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+        // Signal threads to stop
+        self.shutdown_requested.store(true, .release);
+
+        // Wait for all threads to finish
+        for (self.threads) |thread| {
+            thread.join();
+        }
+
         self.socket.deinit();
         self.queue.deinit(allocator);
         allocator.free(self.threads);
@@ -277,20 +285,27 @@ pub const HttpServer = struct {
 
     pub fn shutdown(self: *Self) void {
         self.shutdown_requested.store(true, .release);
+
         // Wait for active connections to finish
         while (self.stats.active_connections.load(.acquire) > 0) {
             std.time.sleep(10 * std.time.ns_per_ms);
         }
-        // Close listening socket
+
+        // Close listening socket to prevent new connections
         self.socket.deinit();
+
+        // Wait for all threads to finish
+        for (self.threads) |thread| {
+            thread.join();
+        }
     }
 
     fn worker(self: *Self, context: HttpServer.ThreadContext) !void {
         var read_buffer: [1024 * 4]u8 = undefined;
 
-        while (true) {
+        while (!self.shutdown_requested.load(.acquire)) {
             // Try to get a connection from the queue
-            while (true) {
+            while (!self.shutdown_requested.load(.acquire)) {
                 if (context.queue.pop()) |conn| {
                     self.handleConnection(conn, &read_buffer, context.config) catch |err| {
                         std.debug.print("Error handling connection: {}\n", .{err});
