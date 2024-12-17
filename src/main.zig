@@ -133,7 +133,7 @@ pub fn main() !void {
         .address = address,
         .routes = &routes,
         .not_found_handler = handleNotFound,
-        .log_level = .debug,
+        .log_level = .info,
         .debug_metrics = true,
     });
     defer {

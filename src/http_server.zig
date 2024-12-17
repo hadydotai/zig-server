@@ -431,8 +431,8 @@ pub const HttpServer = struct {
             }
 
             _ = self.stats.active_connections.fetchAdd(1, .monotonic);
-            self.queue.push(conn) catch |err| {
-                self.logFmt(.warn, "Queue full, dropping connection: {s}", .{@errorName(err)});
+            self.queue.push(conn) catch {
+                // self.logFmt(.warn, "Queue full, dropping connection: {s}", .{@errorName(err)});
                 conn.stream.close();
                 _ = self.stats.active_connections.fetchSub(1, .monotonic);
                 continue :accept_loop;
@@ -662,13 +662,19 @@ pub const HttpServer = struct {
             else
                 0;
 
+            // Lock the queue to get accurate metrics
+            server.queue.mutex.lock();
+            const queue_used = server.queue.used;
+            const queue_size = server.queue.connections.len;
+            server.queue.mutex.unlock();
+
             try std.io.getStdOut().writer().print(
                 clear_screen ++
                     bold ++ "Server Metrics:" ++ reset_color ++ "\n" ++
                     "├─ " ++ green ++ "Uptime: {d}s" ++ reset_color ++ "\n" ++
                     "├─ " ++ blue ++ "Connections: {d} active" ++ reset_color ++ "\n" ++
                     "├─ " ++ yellow ++ "Requests: {d} total ({d:.1}% success)" ++ reset_color ++ "\n" ++
-                    "├─ " ++ "Queue: {d}/{d} used" ++ "\n" ++
+                    "├─ " ++ "Queue: {d}/{d} used ({d:.1}% full)" ++ "\n" ++
                     "└─ " ++ "Memory:\n" ++
                     "    ├─ Total Allocated: {:.2}MB\n" ++
                     "    └─ Avg Request Memory: {:.2}KB\n",
@@ -677,8 +683,9 @@ pub const HttpServer = struct {
                     metrics.active_connections,
                     total_requests,
                     metrics.success_rate,
-                    server.queue.used,
-                    server.queue_size,
+                    queue_used,
+                    queue_size,
+                    @as(f64, @floatFromInt(queue_used)) / @as(f64, @floatFromInt(queue_size)) * 100.0,
                     @as(f64, @floatFromInt(total_bytes)) / 1024.0 / 1024.0,
                     avg_request_memory / 1024.0,
                 },
