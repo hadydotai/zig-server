@@ -322,7 +322,10 @@ pub const HttpServer = struct {
         read_buffer: []u8,
         config: *const HttpServer.Config,
     ) !void {
-        defer conn.stream.close();
+        defer {
+            conn.stream.close();
+            _ = self.stats.active_connections.fetchSub(1, .monotonic);
+        }
 
         var http_srv = std.http.Server.init(conn, read_buffer);
         var last_activity = std.time.milliTimestamp();
@@ -344,6 +347,7 @@ pub const HttpServer = struct {
                 }
             };
 
+            _ = self.stats.total_requests.fetchAdd(1, .monotonic);
             last_activity = std.time.milliTimestamp();
 
             // Create arena allocator for this request
