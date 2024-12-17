@@ -11,6 +11,7 @@ pub fn main() !void {
     var server = try HttpServer.init(allocator, .{
         .address = address,
         .handler = handleRequest,
+        .log_level = .debug,
     });
     defer server.deinit(allocator);
 
