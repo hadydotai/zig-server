@@ -417,35 +417,45 @@ fn HandlerFn(comptime Params: type) type {
     return *const fn (*std.http.Server.Request, *RequestContext, Params) anyerror!void;
 }
 
-pub fn Handler(comptime Params: type, comptime pattern: []const u8) Route {
-    // Compile-time validation of pattern and params
-    comptime {
-        const fields = std.meta.fields(Params);
-        var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
-        var param_count: usize = 0;
+fn makeWrappedHandler(comptime Params: type, comptime pattern: []const u8, comptime handler: HandlerFn(Params)) type {
+    return struct {
+        pub fn wrapped(request: *std.http.Server.Request, req_ctx: *RequestContext) anyerror!void {
+            const params = try buildParams(Params, pattern, request.head.target);
+            try handler(request, req_ctx, params);
+        }
+    };
+}
 
-        while (pattern_parts.next()) |part| {
-            if (part.len > 0 and part[0] == ':') {
-                const param_name = part[1..];
-                // Verify param name exists in Params type
-                for (fields) |field| {
-                    if (std.mem.eql(u8, field.name, param_name)) {
-                        param_count += 1;
-                        break;
+pub fn Handler(comptime Params: type, comptime pattern: []const u8) type {
+    return struct {
+        pub fn init(comptime method: std.http.Method, comptime handler: HandlerFn(Params)) Route {
+            comptime {
+                const fields = std.meta.fields(Params);
+                var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
+                var param_count: usize = 0;
+
+                while (pattern_parts.next()) |part| {
+                    if (part.len > 0 and part[0] == ':') {
+                        const param_name = part[1..];
+                        for (fields) |field| {
+                            if (std.mem.eql(u8, field.name, param_name)) {
+                                param_count += 1;
+                                break;
+                            }
+                        }
                     }
                 }
+                if (param_count != fields.len) {
+                    @compileError("Route pattern parameters don't match Params type");
+                }
             }
-        }
-        // Ensure all params are accounted for
-        if (param_count != fields.len) {
-            @compileError("Route pattern parameters don't match Params type");
-        }
-    }
 
-    return Route{
-        .pattern = pattern,
-        .method = undefined, // Will be set by caller
-        .handler = undefined, // Will be set by caller with wrapped handler
+            return Route{
+                .pattern = pattern,
+                .method = method,
+                .handler = makeWrappedHandler(Params, pattern, handler).wrapped,
+            };
+        }
     };
 }
 

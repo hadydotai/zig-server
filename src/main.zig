@@ -12,7 +12,8 @@ const UserParams = struct {
 };
 
 const PipelineParams = struct {
-    pipelineId: u64,
+    // pipelineId: u64,
+    pipelineId: f32,
     stageId: []const u8,
 };
 
@@ -65,28 +66,8 @@ pub fn main() !void {
 
     // Define routes
     const routes = [_]Route{
-        blk: {
-            var route = Handler(UserParams, "/api/users/:userId");
-            route.method = .GET;
-            route.handler = struct {
-                fn wrapped(request: *std.http.Server.Request, ctx: *RequestContext) anyerror!void {
-                    const params = try http_server.buildParams(UserParams, "/api/users/:userId", request.head.target);
-                    try handleUser(request, ctx, params);
-                }
-            }.wrapped;
-            break :blk route;
-        },
-        blk: {
-            var route = Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId");
-            route.method = .GET;
-            route.handler = struct {
-                fn wrapped(request: *std.http.Server.Request, ctx: *RequestContext) anyerror!void {
-                    const params = try http_server.buildParams(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId", request.head.target);
-                    try handlePipelineStage(request, ctx, params);
-                }
-            }.wrapped;
-            break :blk route;
-        },
+        Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
+        Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
         .{
             .pattern = "/*",
             .method = .GET,
