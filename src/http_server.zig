@@ -1,6 +1,8 @@
 const std = @import("std");
 const Thread = std.Thread;
 const log = std.log.scoped(.http_server);
+const process = std.process;
+const mem = std.mem;
 
 pub const LogLevel = enum {
     debug,
@@ -15,6 +17,7 @@ pub const ServerStats = struct {
     failed_requests: std.atomic.Value(u64),
     bytes_sent: std.atomic.Value(u64),
     bytes_received: std.atomic.Value(u64),
+    total_request_memory: std.atomic.Value(usize),
 };
 
 pub const PathParam = union(enum) {
@@ -109,6 +112,11 @@ pub const Router = struct {
     }
 };
 
+const gpaConfig: std.heap.GeneralPurposeAllocatorConfig = .{
+    .enable_memory_limit = true,
+    .thread_safe = true,
+};
+
 pub const HttpServer = struct {
     const Self = @This();
 
@@ -119,6 +127,7 @@ pub const HttpServer = struct {
     socket: std.net.Server,
     config: Config,
     start_time: i64 = 0,
+    router: Router,
 
     // Internal state
     queue: ConnectionQueue,
@@ -126,15 +135,28 @@ pub const HttpServer = struct {
     stats: ServerStats,
     log_level: LogLevel,
     shutdown_requested: std.atomic.Value(bool),
+    metrics_thread: ?Thread,
+    accept_thread: ?Thread = null,
+
+    // Add GPA reference to track memory
+    allocator: std.mem.Allocator,
+    gpa: *std.heap.GeneralPurposeAllocator(gpaConfig),
+
+    socket_closed: std.atomic.Value(bool),
+    is_shutting_down: std.atomic.Value(bool),
+    thread_joined: std.atomic.Value(bool),
+    joined_threads: []bool, // Track which threads have been joined
 
     pub const Config = struct {
         address: std.net.Address,
         max_connections: u16 = 32,
         queue_size: u16 = 64,
-        router: Router,
+        routes: []const Route,
+        not_found_handler: ?*const fn (*std.http.Server.Request, *RequestContext) anyerror!void,
         read_buffer_size: usize = 1024 * 16,
         keep_alive_timeout_ms: u64 = 5_000,
         log_level: LogLevel = .info,
+        debug_metrics: bool = false,
     };
 
     const ThreadContext = struct {
@@ -158,7 +180,18 @@ pub const HttpServer = struct {
         }
 
         fn deinit(self: *ConnectionQueue, allocator: std.mem.Allocator) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            // First close any remaining connections
+            for (self.connections) |conn| {
+                if (conn) |c| {
+                    c.stream.close();
+                }
+            }
+            // Then free the array
             allocator.free(self.connections);
+            self.used = 0;
         }
 
         fn push(self: *ConnectionQueue, conn: std.net.Server.Connection) !void {
@@ -191,9 +224,31 @@ pub const HttpServer = struct {
             }
             return null;
         }
+
+        fn closeAll(self: *ConnectionQueue) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            for (self.connections) |*slot| {
+                if (slot.*) |conn| {
+                    conn.stream.close();
+                    slot.* = null;
+                }
+            }
+            self.used = 0;
+        }
     };
 
-    pub fn init(allocator: std.mem.Allocator, config: Config) !Self {
+    pub fn init(config: Config) !Self {
+        // Allocate GPA on the heap
+        const gpa_ptr = try std.heap.page_allocator.create(std.heap.GeneralPurposeAllocator(gpaConfig));
+        gpa_ptr.* = std.heap.GeneralPurposeAllocator(gpaConfig){};
+        errdefer {
+            _ = gpa_ptr.deinit();
+            std.heap.page_allocator.destroy(gpa_ptr);
+        }
+
+        const allocator = gpa_ptr.allocator();
         var socket = try config.address.listen(.{ .reuse_address = true });
         errdefer socket.deinit();
 
@@ -202,6 +257,10 @@ pub const HttpServer = struct {
 
         const threads = try allocator.alloc(Thread, config.max_connections);
         errdefer allocator.free(threads);
+
+        const joined = try allocator.alloc(bool, config.max_connections);
+        @memset(joined, false);
+        errdefer allocator.free(joined);
 
         return Self{
             .address = config.address,
@@ -217,31 +276,57 @@ pub const HttpServer = struct {
                 .failed_requests = std.atomic.Value(u64).init(0),
                 .bytes_sent = std.atomic.Value(u64).init(0),
                 .bytes_received = std.atomic.Value(u64).init(0),
+                .total_request_memory = std.atomic.Value(usize).init(0),
             },
             .log_level = config.log_level,
             .shutdown_requested = std.atomic.Value(bool).init(false),
+            .metrics_thread = null,
+            .allocator = allocator,
+            .router = Router.init(allocator, config.routes, config.not_found_handler),
+            .gpa = gpa_ptr,
+            .socket_closed = std.atomic.Value(bool).init(false),
+            .is_shutting_down = std.atomic.Value(bool).init(false),
+            .start_time = 0,
+            .thread_joined = std.atomic.Value(bool).init(false),
+            .joined_threads = joined,
         };
     }
 
-    pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-        // Signal threads to stop
-        self.shutdown_requested.store(true, .release);
-
-        // Wait for all threads to finish
-        for (self.threads) |thread| {
-            thread.join();
+    pub fn deinit(self: *Self) void {
+        // Call shutdown first to ensure clean termination
+        if (!self.shutdown_requested.load(.acquire)) {
+            self.shutdown();
         }
 
-        self.socket.deinit();
-        self.queue.deinit(allocator);
-        allocator.free(self.threads);
+        // Always clean up the connection queue
+        self.queue.deinit(self.allocator);
+
+        // Clean up thread tracking array
+        self.allocator.free(self.joined_threads);
+
+        // Clean up thread array
+        self.allocator.free(self.threads);
+
+        // Clean up GPA last
+        const leaked = self.gpa.deinit();
+        switch (leaked) {
+            .leak => std.debug.print("WARNING: Memory leaks detected during shutdown\n", .{}),
+            .ok => std.debug.print("No memory leaks detected\n", .{}),
+        }
+        std.heap.page_allocator.destroy(self.gpa);
+        std.debug.print("Server shutdown complete\n", .{});
     }
 
     pub fn start(self: *Self) !void {
         self.logFmt(.info, "HTTP server listening on {}", .{self.address});
+        self.start_time = std.time.milliTimestamp();
 
-        // Initialize threads
+        // Start metrics thread if in debug mode
+        if (self.config.debug_metrics) {
+            self.metrics_thread = try Thread.spawn(.{}, printMetrics, .{self});
+        }
 
+        // Initialize worker threads
         const context = ThreadContext{
             .queue = &self.queue,
             .config = &self.config,
@@ -252,24 +337,90 @@ pub const HttpServer = struct {
             thread.* = try Thread.spawn(.{}, worker, .{ self, context });
         }
 
-        self.start_time = std.time.milliTimestamp();
+        // Spawn accept thread and wait for shutdown
+        self.accept_thread = try Thread.spawn(.{}, acceptConnections, .{self});
 
-        // Accept connections and add to queue
+        // Wait for shutdown signal
         while (!self.shutdown_requested.load(.acquire)) {
+            std.time.sleep(100 * std.time.ns_per_ms);
+        }
+    }
+
+    fn acceptConnections(self: *HttpServer) !void {
+        accept_loop: while (!self.shutdown_requested.load(.acquire)) {
+            // Check shutdown frequently
+            if (self.shutdown_requested.load(.acquire)) {
+                break :accept_loop;
+            }
+
+            // Check if socket is closed
+            if (self.socket_closed.load(.acquire)) {
+                break :accept_loop;
+            }
+
+            // Use non-blocking accept with timeout
             const conn = self.socket.accept() catch |err| {
-                if (err == error.ConnectionAborted) break;
-                self.logFmt(.err, "Accept error: {s}", .{@errorName(err)});
-                continue;
+                switch (err) {
+                    error.WouldBlock => {
+                        // Check shutdown every 1ms during blocking
+                        std.time.sleep(1 * std.time.ns_per_ms);
+                        if (self.shutdown_requested.load(.acquire)) {
+                            break :accept_loop;
+                        }
+                        continue :accept_loop;
+                    },
+                    error.ConnectionAborted,
+                    error.FileDescriptorNotASocket,
+                    error.ProcessFdQuotaExceeded,
+                    error.SystemFdQuotaExceeded,
+                    error.SystemResources,
+                    error.SocketNotListening,
+                    error.BlockedByFirewall,
+                    error.ConnectionResetByPeer,
+                    error.ProtocolFailure,
+                    => {
+                        if (self.shutdown_requested.load(.acquire) or
+                            self.socket_closed.load(.acquire))
+                        {
+                            break :accept_loop;
+                        }
+                        self.logFmt(.err, "Accept error: {s}", .{@errorName(err)});
+                        std.time.sleep(10 * std.time.ns_per_ms);
+                        continue :accept_loop;
+                    },
+                    else => {
+                        if (self.shutdown_requested.load(.acquire)) {
+                            break :accept_loop;
+                        }
+                        if (self.socket_closed.load(.acquire)) {
+                            break :accept_loop;
+                        }
+                        return err;
+                    },
+                }
             };
+
+            // Check shutdown before processing connection
+            if (self.shutdown_requested.load(.acquire)) {
+                conn.stream.close();
+                break :accept_loop;
+            }
 
             _ = self.stats.active_connections.fetchAdd(1, .monotonic);
             self.queue.push(conn) catch |err| {
                 self.logFmt(.warn, "Queue full, dropping connection: {s}", .{@errorName(err)});
                 conn.stream.close();
                 _ = self.stats.active_connections.fetchSub(1, .monotonic);
-                continue;
+                continue :accept_loop;
             };
+
+            // Check shutdown after processing connection
+            if (self.shutdown_requested.load(.acquire)) {
+                break :accept_loop;
+            }
         }
+
+        std.debug.print("Accept thread exiting\n", .{});
     }
 
     pub fn logFmt(self: *Self, level: LogLevel, comptime format: []const u8, args: anytype) void {
@@ -284,38 +435,125 @@ pub const HttpServer = struct {
     }
 
     pub fn shutdown(self: *Self) void {
+        // Prevent multiple shutdowns
+        if (self.is_shutting_down.swap(true, .acquire)) {
+            std.debug.print("Shutdown already in progress...\n", .{});
+            return;
+        }
+
+        // Signal shutdown first
         self.shutdown_requested.store(true, .release);
+        std.debug.print("\nShutdown requested...\n", .{});
 
-        // Wait for active connections to finish
-        while (self.stats.active_connections.load(.acquire) > 0) {
+        // Small delay to let threads notice shutdown request
+        std.time.sleep(10 * std.time.ns_per_ms);
+
+        // Close socket to interrupt accept - do this in a safe way
+        if (!self.socket_closed.load(.acquire)) {
+            std.debug.print("Closing socket...\n", .{});
+
+            // Create a temporary connection to unblock accept
+            var localhost: std.net.Address = undefined;
+            localhost = std.net.Address.initIp4([4]u8{ 127, 0, 0, 1 }, self.address.getPort());
+
+            // Try to connect but don't fail if it doesn't work
+            if (std.net.tcpConnectToAddress(localhost)) |temp_socket| {
+                defer temp_socket.close();
+                // Now close the server socket
+                self.socket.deinit();
+                self.socket_closed.store(true, .release);
+            } else |_| {
+                // If connection fails, just close the socket directly
+                self.socket.deinit();
+                self.socket_closed.store(true, .release);
+            }
+        }
+
+        // Another small delay to let accept thread finish
+        std.time.sleep(10 * std.time.ns_per_ms);
+
+        // Close all connections in the queue
+        std.debug.print("Closing queued connections...\n", .{});
+        self.queue.closeAll();
+
+        // Small delay to let connections close
+        std.time.sleep(10 * std.time.ns_per_ms);
+
+        // Only join threads once
+        if (!self.thread_joined.swap(true, .acquire)) {
+            // Force close any remaining connections
+            std.debug.print("Force closing remaining connections...\n", .{});
+            self.stats.active_connections.store(0, .release);
+
+            // Small delay to let connections finish cleanup
             std.time.sleep(10 * std.time.ns_per_ms);
+
+            // Join metrics thread first since it's independent
+            if (self.metrics_thread) |thread| {
+                std.debug.print("Joining metrics thread...\n", .{});
+                thread.join();
+            }
+
+            // Wait for worker threads
+            std.debug.print("Waiting for worker threads to finish...\n", .{});
+            for (self.threads, 0..) |thread, i| {
+                if (!self.joined_threads[i]) {
+                    std.debug.print("Joining worker thread {d}...\n", .{i});
+                    thread.join();
+                    self.joined_threads[i] = true;
+                }
+            }
+
+            // Wait for accept thread last
+            if (self.accept_thread) |thread| {
+                std.debug.print("Joining accept thread...\n", .{});
+                thread.join();
+                std.debug.print("Accept thread joined\n", .{});
+            }
+
+            std.debug.print("All threads joined\n", .{});
         }
 
-        // Close listening socket to prevent new connections
-        self.socket.deinit();
-
-        // Wait for all threads to finish
-        for (self.threads) |thread| {
-            thread.join();
-        }
+        // Final cleanup
+        std.debug.print("Cleanup complete\n", .{});
     }
 
     fn worker(self: *Self, context: HttpServer.ThreadContext) !void {
         var read_buffer: [1024 * 4]u8 = undefined;
 
         while (!self.shutdown_requested.load(.acquire)) {
+            // Check shutdown flag first
+            if (self.shutdown_requested.load(.acquire)) {
+                break;
+            }
+
             // Try to get a connection from the queue
-            while (!self.shutdown_requested.load(.acquire)) {
-                if (context.queue.pop()) |conn| {
-                    self.handleConnection(conn, &read_buffer, context.config) catch |err| {
-                        std.debug.print("Error handling connection: {}\n", .{err});
-                    };
-                    break;
-                }
+            const conn = context.queue.pop() orelse {
+                // No connection, check shutdown more frequently
                 std.time.sleep(1 * std.time.ns_per_ms);
+                continue;
+            };
+
+            // Check shutdown before processing
+            if (self.shutdown_requested.load(.acquire)) {
+                conn.stream.close();
+                break;
+            }
+
+            // Handle the connection
+            self.handleConnection(conn, &read_buffer, context.config) catch |err| {
+                std.debug.print("Error handling connection: {}\n", .{err});
+            };
+
+            // Check shutdown after processing
+            if (self.shutdown_requested.load(.acquire)) {
+                break;
             }
         }
+
+        std.debug.print("Worker thread exiting\n", .{});
     }
+
     fn handleConnection(
         self: *Self,
         conn: std.net.Server.Connection,
@@ -351,7 +589,7 @@ pub const HttpServer = struct {
             last_activity = std.time.milliTimestamp();
 
             // Create arena allocator for this request
-            var arena = std.heap.ArenaAllocator.init(config.router.allocator);
+            var arena = std.heap.ArenaAllocator.init(self.router.allocator);
             defer arena.deinit();
 
             var req_ctx = RequestContext{
@@ -362,9 +600,9 @@ pub const HttpServer = struct {
             defer req_ctx.deinit();
 
             // Find matching route handler
-            const route_match = (try config.router.match(request.head.target, request.head.method)) orelse {
+            const route_match = (try self.router.match(request.head.target, request.head.method)) orelse {
                 // No route found, send 404
-                if (config.router.not_found_handler) |handler| {
+                if (self.router.not_found_handler) |handler| {
                     try handler(&request, &req_ctx);
                 } else {
                     try request.respond("Not Found\n", .{ .status = .not_found });
@@ -381,6 +619,54 @@ pub const HttpServer = struct {
 
             if (!request.head.keep_alive) break;
         }
+    }
+
+    fn printMetrics(server: *HttpServer) !void {
+        const clear_screen = "\x1B[2J\x1B[H";
+        const reset_color = "\x1B[0m";
+        const bold = "\x1B[1m";
+        const green = "\x1B[32m";
+        const yellow = "\x1B[33m";
+        const blue = "\x1B[34m";
+
+        while (!server.shutdown_requested.load(.acquire)) {
+            const metrics = getMetrics(server);
+            const total_bytes = server.gpa.total_requested_bytes;
+            const total_requests = metrics.total_requests;
+            const avg_request_memory = if (total_requests > 0)
+                @as(f64, @floatFromInt(metrics.total_request_memory)) / @as(f64, @floatFromInt(total_requests))
+            else
+                0;
+
+            try std.io.getStdOut().writer().print(
+                clear_screen ++
+                    bold ++ "Server Metrics:" ++ reset_color ++ "\n" ++
+                    "├─ " ++ green ++ "Uptime: {d}s" ++ reset_color ++ "\n" ++
+                    "├─ " ++ blue ++ "Connections: {d} active" ++ reset_color ++ "\n" ++
+                    "├─ " ++ yellow ++ "Requests: {d} total ({d:.1}% success)" ++ reset_color ++ "\n" ++
+                    "├─ " ++ "Queue: {d}/{d} used" ++ "\n" ++
+                    "└─ " ++ "Memory:\n" ++
+                    "    ├─ Total Allocated: {:.2}MB\n" ++
+                    "    └─ Avg Request Memory: {:.2}KB\n",
+                .{
+                    metrics.uptime_seconds,
+                    metrics.active_connections,
+                    total_requests,
+                    metrics.success_rate,
+                    server.queue.used,
+                    server.queue_size,
+                    @as(f64, @floatFromInt(total_bytes)) / 1024.0 / 1024.0,
+                    avg_request_memory / 1024.0,
+                },
+            );
+
+            // Check shutdown flag more frequently
+            var i: usize = 0;
+            while (i < 10 and !server.shutdown_requested.load(.acquire)) : (i += 1) {
+                std.time.sleep(100 * std.time.ns_per_ms);
+            }
+        }
+        std.debug.print("Metrics thread exiting\n", .{});
     }
 };
 
@@ -405,7 +691,10 @@ pub fn getMetrics(self: *HttpServer) struct {
     success_rate: f64,
     bytes_sent: u64,
     bytes_received: u64,
+    total_request_memory: usize,
 } {
+    const now = std.time.milliTimestamp();
+    const uptime = now - self.start_time;
     const total = self.stats.total_requests.load(.monotonic);
     const failed = self.stats.failed_requests.load(.monotonic);
     const success_rate = if (total > 0)
@@ -414,13 +703,14 @@ pub fn getMetrics(self: *HttpServer) struct {
         0.0;
 
     return .{
-        .uptime_seconds = @divFloor(std.time.milliTimestamp() - self.start_time, 1000),
+        .uptime_seconds = @divFloor(uptime, 1000),
         .active_connections = self.stats.active_connections.load(.monotonic),
         .total_requests = total,
         .failed_requests = failed,
         .success_rate = success_rate,
         .bytes_sent = self.stats.bytes_sent.load(.monotonic),
         .bytes_received = self.stats.bytes_received.load(.monotonic),
+        .total_request_memory = self.stats.total_request_memory.load(.monotonic),
     };
 }
 
@@ -428,7 +718,12 @@ pub const RequestContext = struct {
     arena: std.heap.ArenaAllocator,
     params: ?std.StringHashMap(PathParam),
     server: *HttpServer,
+
     pub fn deinit(self: *RequestContext) void {
+        // Track memory used by this request before freeing
+        const request_memory = self.arena.queryCapacity();
+        _ = self.server.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
+
         if (self.params) |*p| {
             p.deinit();
         }

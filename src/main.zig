@@ -92,9 +92,19 @@ fn handleMetrics(request: *std.http.Server.Request, ctx: *RequestContext) !void 
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+    if (@import("builtin").os.tag == .linux) {
+        // Setup signal handlers for clean shutdown
+        const sigint = std.os.linux.Sigaction{
+            .handler = .{ .handler = signalHandler },
+            .mask = std.os.linux.empty_sigset,
+            .flags = 0,
+        };
+        const result = std.os.linux.sigaction(std.os.linux.SIG.INT, &sigint, null);
+        if (result != 0) {
+            std.debug.print("Failed to set up SIGINT handler: {}\n", .{result});
+            return error.SignalSetupFailed;
+        }
+    }
 
     const address = try std.net.Address.parseIp("127.0.0.1", 3005);
 
@@ -119,12 +129,28 @@ pub fn main() !void {
         },
     };
 
-    var server = try HttpServer.init(allocator, .{
+    var server = try HttpServer.init(.{
         .address = address,
-        .router = Router.init(allocator, &routes, handleNotFound),
+        .routes = &routes,
+        .not_found_handler = handleNotFound,
         .log_level = .debug,
+        .debug_metrics = true,
     });
-    defer server.deinit(allocator);
+    defer {
+        std.debug.print("\nInitiating server shutdown...\n", .{});
+        server.deinit();
+    }
+
+    server_ref = &server;
 
     try server.start();
+}
+
+var server_ref: ?*HttpServer = null;
+
+fn signalHandler(sig: c_int) callconv(.C) void {
+    std.debug.print("\nReceived signal {d}, shutting down...\n", .{sig});
+    if (server_ref) |server| {
+        server.shutdown();
+    }
 }
