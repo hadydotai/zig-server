@@ -510,6 +510,10 @@ pub fn Handler(comptime Params: type, comptime pattern: []const u8) type {
                             if (std.mem.eql(u8, field.name, param_name)) {
                                 param_count += 1;
                                 break;
+                            } else {
+                                if (!@hasField(Params, param_name)) {
+                                    @compileError(std.fmt.comptimePrint("Route pattern parameter '{s}' not found in Params type", .{param_name}));
+                                }
                             }
                         }
                     }
