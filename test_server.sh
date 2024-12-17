@@ -18,3 +18,12 @@ for pid in ${pids[@]}; do
 done
 
 echo "All requests completed"
+
+
+# Test POST request with JSON data
+# curl -X POST \
+#   -H "Content-Type: application/json" \
+#   -d '{"name": "John Doe", "email": "john@example.com", "age": 30}' \
+#   http://localhost:3005/api/users/123
+
+# echo "POST request completed"
