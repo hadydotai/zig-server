@@ -412,3 +412,76 @@ pub const RequestContext = struct {
         self.arena.deinit();
     }
 };
+
+fn HandlerFn(comptime Params: type) type {
+    return *const fn (*std.http.Server.Request, *RequestContext, Params) anyerror!void;
+}
+
+pub fn Handler(comptime Params: type, comptime pattern: []const u8) Route {
+    // Compile-time validation of pattern and params
+    comptime {
+        const fields = std.meta.fields(Params);
+        var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
+        var param_count: usize = 0;
+
+        while (pattern_parts.next()) |part| {
+            if (part.len > 0 and part[0] == ':') {
+                const param_name = part[1..];
+                // Verify param name exists in Params type
+                for (fields) |field| {
+                    if (std.mem.eql(u8, field.name, param_name)) {
+                        param_count += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        // Ensure all params are accounted for
+        if (param_count != fields.len) {
+            @compileError("Route pattern parameters don't match Params type");
+        }
+    }
+
+    return Route{
+        .pattern = pattern,
+        .method = undefined, // Will be set by caller
+        .handler = undefined, // Will be set by caller with wrapped handler
+    };
+}
+
+fn parseParam(comptime T: type, value: []const u8) !T {
+    switch (@typeInfo(T)) {
+        .int => return std.fmt.parseInt(T, value, 10),
+        .float => return std.fmt.parseFloat(T, value),
+        .pointer => |ptr| {
+            if (ptr.size == .Slice and ptr.child == u8) {
+                return value;
+            }
+            @compileError("Unsupported pointer type");
+        },
+        else => @compileError("Unsupported parameter type"),
+    }
+}
+
+pub fn buildParams(comptime Params: type, pattern: []const u8, path: []const u8) !Params {
+    var params: Params = undefined;
+    const fields = std.meta.fields(Params);
+
+    var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
+    var path_parts = std.mem.splitScalar(u8, path, '/');
+
+    while (pattern_parts.next()) |pattern_part| {
+        const path_part = path_parts.next() orelse return error.PathTooShort;
+
+        if (pattern_part.len > 0 and pattern_part[0] == ':') {
+            const param_name = pattern_part[1..];
+            inline for (fields) |field| {
+                if (std.mem.eql(u8, field.name, param_name)) {
+                    @field(params, field.name) = try parseParam(field.type, path_part);
+                }
+            }
+        }
+    }
+
+    return params;
+}
