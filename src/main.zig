@@ -82,6 +82,15 @@ fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void
     });
 }
 
+fn handleMetrics(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+    const metrics = http_server.getMetrics(ctx.server);
+    const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Metrics: {}\n", .{metrics});
+    try request.respond(response, .{
+        .status = .ok,
+        .keep_alive = request.head.keep_alive,
+    });
+}
+
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
     defer _ = gpa.deinit();
@@ -97,6 +106,11 @@ pub fn main() !void {
             .pattern = "/api/users/:userId",
             .method = .POST,
             .handler = handleUserPost,
+        },
+        .{
+            .pattern = "/metrics",
+            .method = .GET,
+            .handler = handleMetrics,
         },
         .{
             .pattern = "/*",

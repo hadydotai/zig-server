@@ -118,6 +118,7 @@ pub const HttpServer = struct {
     queue_size: u16,
     socket: std.net.Server,
     config: Config,
+    start_time: i64 = 0,
 
     // Internal state
     queue: ConnectionQueue,
@@ -240,8 +241,10 @@ pub const HttpServer = struct {
 
         // Start worker threads
         for (self.threads) |*thread| {
-            thread.* = try Thread.spawn(.{}, worker, .{context});
+            thread.* = try Thread.spawn(.{}, worker, .{ self, context });
         }
+
+        self.start_time = std.time.milliTimestamp();
 
         // Accept connections and add to queue
         while (!self.shutdown_requested.load(.acquire)) {
@@ -281,85 +284,86 @@ pub const HttpServer = struct {
         // Close listening socket
         self.socket.deinit();
     }
-};
 
-fn worker(context: HttpServer.ThreadContext) !void {
-    var read_buffer: [1024 * 4]u8 = undefined;
+    fn worker(self: *Self, context: HttpServer.ThreadContext) !void {
+        var read_buffer: [1024 * 4]u8 = undefined;
 
-    while (true) {
-        // Try to get a connection from the queue
         while (true) {
-            if (context.queue.pop()) |conn| {
-                handleConnection(conn, &read_buffer, context.config) catch |err| {
-                    std.debug.print("Error handling connection: {}\n", .{err});
-                };
+            // Try to get a connection from the queue
+            while (true) {
+                if (context.queue.pop()) |conn| {
+                    self.handleConnection(conn, &read_buffer, context.config) catch |err| {
+                        std.debug.print("Error handling connection: {}\n", .{err});
+                    };
+                    break;
+                }
+                std.time.sleep(1 * std.time.ns_per_ms);
+            }
+        }
+    }
+    fn handleConnection(
+        self: *Self,
+        conn: std.net.Server.Connection,
+        read_buffer: []u8,
+        config: *const HttpServer.Config,
+    ) !void {
+        defer conn.stream.close();
+
+        var http_srv = std.http.Server.init(conn, read_buffer);
+        var last_activity = std.time.milliTimestamp();
+
+        while (true) {
+            // Check keep-alive timeout
+            const now = std.time.milliTimestamp();
+            if (now - last_activity > config.keep_alive_timeout_ms) {
                 break;
             }
-            std.time.sleep(1 * std.time.ns_per_ms);
-        }
-    }
-}
 
-fn handleConnection(
-    conn: std.net.Server.Connection,
-    read_buffer: []u8,
-    config: *const HttpServer.Config,
-) !void {
-    defer conn.stream.close();
+            var request = http_srv.receiveHead() catch |err| {
+                switch (err) {
+                    error.HttpConnectionClosing, error.HttpHeadersInvalid, error.HttpHeadersUnreadable, error.HttpRequestTruncated => break,
+                    else => {
+                        std.log.err("Connection error: {s}", .{@errorName(err)});
+                        return err;
+                    },
+                }
+            };
 
-    var http_srv = std.http.Server.init(conn, read_buffer);
-    var last_activity = std.time.milliTimestamp();
+            last_activity = std.time.milliTimestamp();
 
-    while (true) {
-        // Check keep-alive timeout
-        const now = std.time.milliTimestamp();
-        if (now - last_activity > config.keep_alive_timeout_ms) {
-            break;
-        }
+            // Create arena allocator for this request
+            var arena = std.heap.ArenaAllocator.init(config.router.allocator);
+            defer arena.deinit();
 
-        var request = http_srv.receiveHead() catch |err| {
-            switch (err) {
-                error.HttpConnectionClosing, error.HttpHeadersInvalid, error.HttpHeadersUnreadable, error.HttpRequestTruncated => break,
-                else => {
-                    std.log.err("Connection error: {s}", .{@errorName(err)});
-                    return err;
-                },
-            }
-        };
+            var req_ctx = RequestContext{
+                .arena = arena,
+                .params = null,
+                .server = self,
+            };
+            defer req_ctx.deinit();
 
-        last_activity = std.time.milliTimestamp();
+            // Find matching route handler
+            const route_match = (try config.router.match(request.head.target, request.head.method)) orelse {
+                // No route found, send 404
+                if (config.router.not_found_handler) |handler| {
+                    try handler(&request, &req_ctx);
+                } else {
+                    try request.respond("Not Found\n", .{ .status = .not_found });
+                }
+                if (!request.head.keep_alive) break;
+                continue;
+            };
 
-        // Create arena allocator for this request
-        var arena = std.heap.ArenaAllocator.init(config.router.allocator);
-        defer arena.deinit();
+            // Set the matched params
+            req_ctx.params = route_match.params;
 
-        var req_ctx = RequestContext{
-            .arena = arena,
-            .params = null,
-        };
-        defer req_ctx.deinit();
+            // Execute the route handler
+            try route_match.handler(&request, &req_ctx);
 
-        // Find matching route handler
-        const route_match = (try config.router.match(request.head.target, request.head.method)) orelse {
-            // No route found, send 404
-            if (config.router.not_found_handler) |handler| {
-                try handler(&request, &req_ctx);
-            } else {
-                try request.respond("Not Found\n", .{ .status = .not_found });
-            }
             if (!request.head.keep_alive) break;
-            continue;
-        };
-
-        // Set the matched params
-        req_ctx.params = route_match.params;
-
-        // Execute the route handler
-        try route_match.handler(&request, &req_ctx);
-
-        if (!request.head.keep_alive) break;
+        }
     }
-}
+};
 
 pub const HealthCheck = struct {
     fn check(server: *HttpServer) bool {
@@ -375,7 +379,7 @@ pub const HealthCheck = struct {
 };
 
 pub fn getMetrics(self: *HttpServer) struct {
-    uptime_seconds: u64,
+    uptime_seconds: i64,
     active_connections: usize,
     total_requests: u64,
     failed_requests: u64,
@@ -404,7 +408,7 @@ pub fn getMetrics(self: *HttpServer) struct {
 pub const RequestContext = struct {
     arena: std.heap.ArenaAllocator,
     params: ?std.StringHashMap(PathParam),
-
+    server: *HttpServer,
     pub fn deinit(self: *RequestContext) void {
         if (self.params) |*p| {
             p.deinit();
