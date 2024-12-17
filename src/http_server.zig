@@ -17,6 +17,98 @@ pub const ServerStats = struct {
     bytes_received: std.atomic.Value(u64),
 };
 
+pub const PathParam = union(enum) {
+    string: []const u8,
+    uint: u64,
+    int: i64,
+    float: f64,
+};
+
+pub const RouteMatch = struct {
+    handler: *const fn (*std.http.Server.Request, *RequestContext) anyerror!void,
+    params: std.StringHashMap(PathParam),
+};
+
+pub const Route = struct {
+    pattern: []const u8,
+    method: std.http.Method,
+    handler: *const fn (*std.http.Server.Request, *RequestContext) anyerror!void,
+};
+
+pub const Router = struct {
+    routes: []const Route,
+    not_found_handler: ?*const fn (*std.http.Server.Request, *RequestContext) anyerror!void,
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator, routes: []const Route, not_found_handler: ?*const fn (*std.http.Server.Request, *RequestContext) anyerror!void) Router {
+        return .{
+            .routes = routes,
+            .not_found_handler = not_found_handler,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn match(self: *const Router, path: []const u8, method: std.http.Method) !?RouteMatch {
+        var params = std.StringHashMap(PathParam).init(self.allocator);
+        errdefer params.deinit();
+
+        for (self.routes) |route| {
+            if (route.method != method) continue;
+
+            if (try matchPattern(self.allocator, route.pattern, path, &params)) {
+                return RouteMatch{
+                    .handler = route.handler,
+                    .params = params,
+                };
+            }
+            params.clearRetainingCapacity();
+        }
+
+        params.deinit();
+        return if (self.not_found_handler) |handler|
+            RouteMatch{
+                .handler = handler,
+                .params = std.StringHashMap(PathParam).init(self.allocator),
+            }
+        else
+            null;
+    }
+
+    fn matchPattern(allocator: std.mem.Allocator, pattern: []const u8, path: []const u8, params: *std.StringHashMap(PathParam)) !bool {
+        var pattern_parts = std.mem.splitScalar(u8, std.mem.trim(u8, pattern, "/"), '/');
+        var path_parts = std.mem.splitScalar(u8, std.mem.trim(u8, path, "/"), '/');
+
+        // Handle empty pattern case
+        if (pattern_parts.next() == null) {
+            return path_parts.next() == null; // Match only if path is also empty
+        }
+
+        // Reset iterators
+        pattern_parts = std.mem.splitScalar(u8, std.mem.trim(u8, pattern, "/"), '/');
+        path_parts = std.mem.splitScalar(u8, std.mem.trim(u8, path, "/"), '/');
+
+        while (pattern_parts.next()) |pattern_part| {
+            const path_part = path_parts.next() orelse return false;
+
+            if (pattern_part.len > 0 and pattern_part[0] == ':') {
+                // This is a named parameter
+                const param_name = pattern_part[1..];
+                try params.put(param_name, .{ .string = try allocator.dupe(u8, path_part) });
+            } else if (pattern_part.len > 0 and pattern_part[0] == '*') {
+                // This is a wildcard parameter
+                const param_name = if (pattern_part.len > 1) pattern_part[1..] else "wildcard";
+                const remaining_path = try std.mem.join(allocator, "/", &.{ path_part, path_parts.rest() });
+                try params.put(param_name, .{ .string = remaining_path });
+                return true;
+            } else if (!std.mem.eql(u8, pattern_part, path_part)) {
+                return false;
+            }
+        }
+
+        return path_parts.next() == null; // Ensure we've consumed the entire path
+    }
+};
+
 pub const HttpServer = struct {
     const Self = @This();
 
@@ -25,7 +117,6 @@ pub const HttpServer = struct {
     max_connections: u16,
     queue_size: u16,
     socket: std.net.Server,
-    handler: *const fn (*std.http.Server.Request) anyerror!void,
     config: Config,
 
     // Internal state
@@ -39,13 +130,15 @@ pub const HttpServer = struct {
         address: std.net.Address,
         max_connections: u16 = 32,
         queue_size: u16 = 64,
-        handler: *const fn (*std.http.Server.Request) anyerror!void,
+        router: Router,
         read_buffer_size: usize = 1024 * 16,
-        // connection_timeout_ms: u64 = 30_000,
         keep_alive_timeout_ms: u64 = 5_000,
-        // max_header_size: usize = 1024 * 8,
-        // max_body_size: usize = 1024 * 1024,
         log_level: LogLevel = .info,
+    };
+
+    const ThreadContext = struct {
+        queue: *ConnectionQueue,
+        config: *const Config,
     };
 
     const ConnectionQueue = struct {
@@ -114,7 +207,6 @@ pub const HttpServer = struct {
             .max_connections = config.max_connections,
             .queue_size = config.queue_size,
             .socket = socket,
-            .handler = config.handler,
             .config = config,
             .queue = queue,
             .threads = threads,
@@ -140,15 +232,9 @@ pub const HttpServer = struct {
         self.logFmt(.info, "HTTP server listening on {}", .{self.address});
 
         // Initialize threads
-        const Context = struct {
-            queue: *ConnectionQueue,
-            handler: *const fn (*std.http.Server.Request) anyerror!void,
-            config: *const Config,
-        };
 
-        const context = Context{
+        const context = ThreadContext{
             .queue = &self.queue,
-            .handler = self.handler,
             .config = &self.config,
         };
 
@@ -197,14 +283,14 @@ pub const HttpServer = struct {
     }
 };
 
-fn worker(context: anytype) !void {
+fn worker(context: HttpServer.ThreadContext) !void {
     var read_buffer: [1024 * 4]u8 = undefined;
 
     while (true) {
         // Try to get a connection from the queue
         while (true) {
             if (context.queue.pop()) |conn| {
-                handleConnection(conn, &read_buffer, context.handler, context.config) catch |err| {
+                handleConnection(conn, &read_buffer, context.config) catch |err| {
                     std.debug.print("Error handling connection: {}\n", .{err});
                 };
                 break;
@@ -217,19 +303,11 @@ fn worker(context: anytype) !void {
 fn handleConnection(
     conn: std.net.Server.Connection,
     read_buffer: []u8,
-    handler: *const fn (*std.http.Server.Request) anyerror!void,
     config: *const HttpServer.Config,
 ) !void {
     defer conn.stream.close();
 
-    // Set socket timeout
-    // try conn.stream.setReadTimeout(config.connection_timeout_ms * std.time.ns_per_ms);
-    // try conn.stream.setWriteTimeout(config.connection_timeout_ms * std.time.ns_per_ms);
-
     var http_srv = std.http.Server.init(conn, read_buffer);
-    // http_srv.max_request_headers_size = config.max_header_size;
-    // http_srv.max_request_body_size = config.max_body_size;
-
     var last_activity = std.time.milliTimestamp();
 
     while (true) {
@@ -251,11 +329,33 @@ fn handleConnection(
 
         last_activity = std.time.milliTimestamp();
 
-        handler(&request) catch |err| {
-            std.log.err("Handler error: {s}", .{@errorName(err)});
-            try request.respond("Internal Server Error", .{ .status = .internal_server_error });
-            break;
+        // Create arena allocator for this request
+        var arena = std.heap.ArenaAllocator.init(config.router.allocator);
+        defer arena.deinit();
+
+        var req_ctx = RequestContext{
+            .arena = arena,
+            .params = null,
         };
+        defer req_ctx.deinit();
+
+        // Find matching route handler
+        const route_match = (try config.router.match(request.head.target, request.head.method)) orelse {
+            // No route found, send 404
+            if (config.router.not_found_handler) |handler| {
+                try handler(&request, &req_ctx);
+            } else {
+                try request.respond("Not Found\n", .{ .status = .not_found });
+            }
+            if (!request.head.keep_alive) break;
+            continue;
+        };
+
+        // Set the matched params
+        req_ctx.params = route_match.params;
+
+        // Execute the route handler
+        try route_match.handler(&request, &req_ctx);
 
         if (!request.head.keep_alive) break;
     }
@@ -300,3 +400,15 @@ pub fn getMetrics(self: *HttpServer) struct {
         .bytes_received = self.stats.bytes_received.load(.monotonic),
     };
 }
+
+pub const RequestContext = struct {
+    arena: std.heap.ArenaAllocator,
+    params: ?std.StringHashMap(PathParam),
+
+    pub fn deinit(self: *RequestContext) void {
+        if (self.params) |*p| {
+            p.deinit();
+        }
+        self.arena.deinit();
+    }
+};
