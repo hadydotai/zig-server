@@ -53,7 +53,17 @@ pub const Router = struct {
 
     pub fn match(self: *const Router, path: []const u8, method: std.http.Method) !?RouteMatch {
         var params = std.StringHashMap(PathParam).init(self.allocator);
-        errdefer params.deinit();
+        errdefer {
+            // Free any allocated parameter values
+            var param_iter = params.iterator();
+            while (param_iter.next()) |entry| {
+                switch (entry.value_ptr.*) {
+                    .string => |str| self.allocator.free(str),
+                    else => {},
+                }
+            }
+            params.deinit();
+        }
 
         for (self.routes) |route| {
             if (route.method != method) continue;
@@ -63,6 +73,14 @@ pub const Router = struct {
                     .handler = route.handler,
                     .params = params,
                 };
+            }
+            // Clear any allocated parameters before trying next route
+            var param_iter = params.iterator();
+            while (param_iter.next()) |entry| {
+                switch (entry.value_ptr.*) {
+                    .string => |str| self.allocator.free(str),
+                    else => {},
+                }
             }
             params.clearRetainingCapacity();
         }
@@ -101,7 +119,13 @@ pub const Router = struct {
                 // This is a wildcard parameter
                 const param_name = if (pattern_part.len > 1) pattern_part[1..] else "wildcard";
                 const remaining_path = try std.mem.join(allocator, "/", &.{ path_part, path_parts.rest() });
-                try params.put(param_name, .{ .string = remaining_path });
+                errdefer allocator.free(remaining_path);
+
+                // If we fail to put the parameter, free the allocated memory
+                params.put(param_name, .{ .string = remaining_path }) catch |err| {
+                    allocator.free(remaining_path);
+                    return err;
+                };
                 return true;
             } else if (!std.mem.eql(u8, pattern_part, path_part)) {
                 return false;
@@ -725,6 +749,14 @@ pub const RequestContext = struct {
         _ = self.server.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
 
         if (self.params) |*p| {
+            // Free any allocated parameter values
+            var param_iter = p.iterator();
+            while (param_iter.next()) |entry| {
+                switch (entry.value_ptr.*) {
+                    .string => |str| self.server.router.allocator.free(str),
+                    else => {},
+                }
+            }
             p.deinit();
         }
         self.arena.deinit();
