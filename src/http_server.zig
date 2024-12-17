@@ -5,6 +5,7 @@ const process = std.process;
 const mem = std.mem;
 
 pub const LogLevel = enum {
+    none,
     info,
     warn,
     err,
@@ -467,7 +468,7 @@ pub const HttpServer = struct {
             }
         }
 
-        std.debug.print("Accept thread exiting\n", .{});
+        self.logFmt(.debug, "Accept thread exiting\n", .{});
     }
 
     pub fn logFmt(self: *Self, level: LogLevel, comptime format: []const u8, args: anytype) void {
@@ -477,6 +478,7 @@ pub const HttpServer = struct {
                 .info => log.info(format, args),
                 .warn => log.warn(format, args),
                 .err => log.err(format, args),
+                else => return,
             }
         }
     }
@@ -484,20 +486,20 @@ pub const HttpServer = struct {
     pub fn shutdown(self: *Self) void {
         // Prevent multiple shutdowns
         if (self.is_shutting_down.swap(true, .acquire)) {
-            std.debug.print("Shutdown already in progress...\n", .{});
+            self.logFmt(.debug, "Shutdown already in progress...", .{});
             return;
         }
 
         // Signal shutdown first
         self.shutdown_requested.store(true, .release);
-        std.debug.print("\nShutdown requested...\n", .{});
+        self.logFmt(.debug, "Shutdown requested...", .{});
 
         // Small delay to let threads notice shutdown request
         std.time.sleep(10 * std.time.ns_per_ms);
 
         // Close socket to interrupt accept - do this in a safe way
         if (!self.socket_closed.load(.acquire)) {
-            std.debug.print("Closing socket...\n", .{});
+            self.logFmt(.debug, "Closing socket...", .{});
 
             // Create a temporary connection to unblock accept
             var localhost: std.net.Address = undefined;
@@ -520,7 +522,7 @@ pub const HttpServer = struct {
         std.time.sleep(10 * std.time.ns_per_ms);
 
         // Close all connections in the queue
-        std.debug.print("Closing queued connections...\n", .{});
+        self.logFmt(.debug, "Closing queued connections...", .{});
         self.queue.closeAll();
 
         // Small delay to let connections close
@@ -529,7 +531,7 @@ pub const HttpServer = struct {
         // Only join threads once
         if (!self.thread_joined.swap(true, .acquire)) {
             // Force close any remaining connections
-            std.debug.print("Force closing remaining connections...\n", .{});
+            self.logFmt(.debug, "Force closing remaining connections...", .{});
             self.stats.active_connections.store(0, .release);
 
             // Small delay to let connections finish cleanup
@@ -537,15 +539,15 @@ pub const HttpServer = struct {
 
             // Join metrics thread first since it's independent
             if (self.metrics_thread) |thread| {
-                std.debug.print("Joining metrics thread...\n", .{});
+                self.logFmt(.debug, "Joining metrics thread...", .{});
                 thread.join();
             }
 
             // Wait for worker threads
-            std.debug.print("Waiting for worker threads to finish...\n", .{});
+            self.logFmt(.warn, "Waiting for worker threads to finish...", .{});
             for (self.threads, 0..) |thread, i| {
                 if (!self.joined_threads[i]) {
-                    std.debug.print("Joining worker thread {d}...\n", .{i});
+                    self.logFmt(.debug, "Joining worker thread {d}...", .{i});
                     thread.join();
                     self.joined_threads[i] = true;
                 }
@@ -553,16 +555,16 @@ pub const HttpServer = struct {
 
             // Wait for accept thread last
             if (self.accept_thread) |thread| {
-                std.debug.print("Joining accept thread...\n", .{});
+                self.logFmt(.debug, "Joining accept thread...", .{});
                 thread.join();
-                std.debug.print("Accept thread joined\n", .{});
+                self.logFmt(.debug, "Accept thread joined", .{});
             }
 
-            std.debug.print("All threads joined\n", .{});
+            self.logFmt(.debug, "All threads joined", .{});
         }
 
         // Final cleanup
-        std.debug.print("Cleanup complete\n", .{});
+        self.logFmt(.debug, "Cleanup complete", .{});
     }
 
     fn worker(self: *Self, context: HttpServer.ThreadContext) !void {
@@ -589,7 +591,7 @@ pub const HttpServer = struct {
 
             // Handle the connection
             self.handleConnection(conn, &read_buffer, context.config) catch |err| {
-                std.debug.print("Error handling connection: {}\n", .{err});
+                self.logFmt(.err, "Error handling connection: {s}", .{@errorName(err)});
             };
 
             // Check shutdown after processing
@@ -598,7 +600,7 @@ pub const HttpServer = struct {
             }
         }
 
-        std.debug.print("Worker thread exiting\n", .{});
+        self.logFmt(.debug, "Worker thread exiting", .{});
     }
 
     fn handleConnection(
@@ -626,7 +628,7 @@ pub const HttpServer = struct {
                 switch (err) {
                     error.HttpConnectionClosing, error.HttpHeadersInvalid, error.HttpHeadersUnreadable, error.HttpRequestTruncated => break,
                     else => {
-                        std.log.err("Connection error: {s}", .{@errorName(err)});
+                        self.logFmt(.err, "Connection error: {s}", .{@errorName(err)});
                         return err;
                     },
                 }
@@ -724,7 +726,6 @@ pub const HttpServer = struct {
                 std.time.sleep(100 * std.time.ns_per_ms);
             }
         }
-        std.debug.print("Metrics thread exiting\n", .{});
     }
 };
 
