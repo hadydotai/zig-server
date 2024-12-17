@@ -6,10 +6,20 @@ const mem = std.mem;
 
 pub const LogLevel = enum {
     none,
-    info,
-    warn,
     err,
+    warn,
+    info,
     debug,
+
+    pub fn shouldLog(self: LogLevel, level: LogLevel) bool {
+        return switch (self) {
+            .debug => true, // Debug prints everything
+            .info => level == .info, // Info prints only info
+            .warn => level == .warn or level == .info, // Warn prints warn or info
+            .err => level == .err or level == .warn or level == .info, // Err prints err or warn or info
+            .none => false, // None prints nothing
+        };
+    }
 };
 
 pub const ServerStats = struct {
@@ -472,13 +482,13 @@ pub const HttpServer = struct {
     }
 
     pub fn logFmt(self: *Self, level: LogLevel, comptime format: []const u8, args: anytype) void {
-        if (@intFromEnum(level) >= @intFromEnum(self.log_level)) {
+        if (self.log_level.shouldLog(level)) {
             switch (level) {
                 .debug => log.debug(format, args),
                 .info => log.info(format, args),
                 .warn => log.warn(format, args),
                 .err => log.err(format, args),
-                else => return,
+                .none => {},
             }
         }
     }
