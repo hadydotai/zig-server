@@ -8,7 +8,7 @@ const RequestContext = @import("http_server.zig").RequestContext;
 const Handler = @import("http_server.zig").Handler;
 const jwt = @import("jwt.zig");
 
-const pubkey = @embedFile("pubkey.key");
+const pubkey = @embedFile("public.pem");
 
 // const UserParams = struct {
 //     userId: u64,
@@ -53,19 +53,19 @@ fn handleNotFound(request: *std.http.Server.Request, ctx: *RequestContext) !void
     });
 }
 
-// fn handleRoot(request: *std.http.Server.Request, ctx: *RequestContext) !void {
-//     // const msg = ctx.params.?.get("wildcard").?.string;
-//     // const full_msg = std.fmt.allocPrint(ctx.arena.allocator(), "The message you wrote {s}\n", .{msg}) catch "Hello World!";
-//     // try request.respond(full_msg, .{
-//     //     .status = .ok,
-//     //     .keep_alive = request.head.keep_alive,
-//     // });
-//     _ = ctx;
-//     try request.respond("Hello World!\n", .{
-//         .status = .ok,
-//         .keep_alive = request.head.keep_alive,
-//     });
-// }
+fn handleRoot(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+    // const msg = ctx.params.?.get("wildcard").?.string;
+    // const full_msg = std.fmt.allocPrint(ctx.arena.allocator(), "The message you wrote {s}\n", .{msg}) catch "Hello World!";
+    // try request.respond(full_msg, .{
+    //     .status = .ok,
+    //     .keep_alive = request.head.keep_alive,
+    // });
+    _ = ctx;
+    try request.respond("Hello World!\n", .{
+        .status = .ok,
+        .keep_alive = request.head.keep_alive,
+    });
+}
 
 // fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void {
 //     const bodyReader = try request.reader();
@@ -138,7 +138,9 @@ fn handleJwt(request: *std.http.Server.Request, ctx: *RequestContext) !void {
     const JwtData = struct {
         email: []const u8,
     };
-    const jwt_data = try jwt.validate(JwtData, ctx.arena.allocator(), .RS256, token, .{});
+    const jwt_data = try jwt.validate(JwtData, ctx.arena.allocator(), .HS256, token, .{
+        .key = pubkey,
+    });
     defer jwt_data.deinit();
 
     // const cookie = std.http.Cookie{
@@ -146,9 +148,11 @@ fn handleJwt(request: *std.http.Server.Request, ctx: *RequestContext) !void {
     //     .value = token,
     //     .expires = std.time.unixEpoch + std.time.Duration{ .seconds = 60 * 60 * 24 * 30 },
     // };
+    const cookie_body = std.fmt.allocPrint(ctx.arena.allocator(), "jwt={s}; Max-Age=3600; Path=/", .{token}) catch "jwt=; Max-Age=3600; Path=/";
+
     const cookie = std.http.Header{
         .name = "Set-Cookie",
-        .value = "jwt=" ++ token ++ "; Max-Age=3600; Path=/",
+        .value = cookie_body,
     };
 
     try request.respond(redirect_url, .{
@@ -193,6 +197,11 @@ pub fn main() !void {
             .method = .POST,
             .handler = handleJwt,
         },
+        .{
+            .pattern = "/",
+            .method = .GET,
+            .handler = handleRoot,
+        },
         // Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
         // Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
         // .{
@@ -217,7 +226,7 @@ pub fn main() !void {
         .routes = &routes,
         .not_found_handler = handleNotFound,
         .log_level = .info,
-        .debug_metrics = false,
+        .debug_metrics = true,
         .max_connections = 128,
         .queue_size = 256,
     });
