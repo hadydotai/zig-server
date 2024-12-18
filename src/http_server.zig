@@ -224,6 +224,8 @@ pub const HttpServer = struct {
     const ConnectionQueue = struct {
         connections: []?std.net.Server.Connection,
         mutex: Thread.Mutex,
+        not_empty: Thread.Condition,
+        not_full: Thread.Condition,
         used: usize,
         total_dropped: std.atomic.Value(usize),
 
@@ -233,6 +235,8 @@ pub const HttpServer = struct {
             return .{
                 .connections = connections,
                 .mutex = .{},
+                .not_empty = .{},
+                .not_full = .{},
                 .used = 0,
                 .total_dropped = std.atomic.Value(usize).init(0),
             };
@@ -257,7 +261,8 @@ pub const HttpServer = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            if (self.used >= self.connections.len) {
+            // Wait until there's space in the queue or shutdown is requested
+            while (self.used >= self.connections.len) {
                 _ = self.total_dropped.fetchAdd(1, .monotonic);
                 return error.QueueFull;
             }
@@ -266,6 +271,8 @@ pub const HttpServer = struct {
                 if (slot.* == null) {
                     slot.* = conn;
                     self.used += 1;
+                    // Signal that the queue is not empty
+                    self.not_empty.signal();
                     return;
                 }
             }
@@ -275,14 +282,20 @@ pub const HttpServer = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
 
-            for (self.connections) |*slot| {
-                if (slot.*) |conn| {
-                    slot.* = null;
-                    self.used -= 1;
-                    return conn;
+            // Wait until there's a connection in the queue
+            while (true) {
+                for (self.connections) |*slot| {
+                    if (slot.*) |conn| {
+                        slot.* = null;
+                        self.used -= 1;
+                        // Signal that the queue is not full
+                        self.not_full.signal();
+                        return conn;
+                    }
                 }
+                // If no connection was found, wait for one
+                self.not_empty.wait(&self.mutex);
             }
-            return null;
         }
 
         fn closeAll(self: *ConnectionQueue) void {
@@ -296,6 +309,9 @@ pub const HttpServer = struct {
                 }
             }
             self.used = 0;
+            // Wake up any waiting threads
+            self.not_empty.broadcast();
+            self.not_full.broadcast();
         }
     };
 
@@ -417,37 +433,43 @@ pub const HttpServer = struct {
         const base_backoff = 1 * std.time.ns_per_ms;
 
         accept_loop: while (!self.shutdown_requested.load(.acquire)) {
-            // Check shutdown frequently
-            if (self.shutdown_requested.load(.acquire)) {
-                break :accept_loop;
-            }
-
-            // Check if socket is closed
-            if (self.socket_closed.load(.acquire)) {
+            // Check shutdown and socket status
+            if (self.shutdown_requested.load(.acquire) or self.socket_closed.load(.acquire)) {
                 break :accept_loop;
             }
 
             // Check queue capacity and apply backoff if needed
             self.queue.mutex.lock();
             const queue_usage = @as(f64, @floatFromInt(self.queue.used)) / @as(f64, @floatFromInt(self.queue.connections.len));
-            self.queue.mutex.unlock();
 
             if (queue_usage > 0.8) { // Start backing off at 80% capacity
+                self.queue.mutex.unlock();
                 backoff_time = @min(backoff_time + base_backoff, max_backoff);
-                std.time.sleep(backoff_time);
-            } else if (queue_usage < 0.5) { // Reset backoff when queue is less than 50% full
+
+                // Wait for the not_full condition with timeout
+                self.queue.mutex.lock();
+                self.queue.not_full.timedWait(&self.queue.mutex, backoff_time) catch {
+                    // Timeout occurred
+                    self.queue.mutex.unlock();
+                    continue :accept_loop;
+                };
+                self.queue.mutex.unlock();
+            } else {
+                self.queue.mutex.unlock();
                 backoff_time = 0;
             }
 
-            // Use non-blocking accept with timeout
+            // Use non-blocking accept
             const conn = self.socket.accept() catch |err| {
                 switch (err) {
                     error.WouldBlock => {
-                        // Check shutdown every 1ms during blocking
-                        std.time.sleep(1 * std.time.ns_per_ms);
-                        if (self.shutdown_requested.load(.acquire)) {
-                            break :accept_loop;
-                        }
+                        // Wait for a short time before trying again
+                        self.queue.mutex.lock();
+                        self.queue.not_full.timedWait(&self.queue.mutex, 1 * std.time.ns_per_ms) catch {
+                            self.queue.mutex.unlock();
+                            continue :accept_loop;
+                        };
+                        self.queue.mutex.unlock();
                         continue :accept_loop;
                     },
                     error.ConnectionAborted,
@@ -466,14 +488,19 @@ pub const HttpServer = struct {
                             break :accept_loop;
                         }
                         self.logFmt(.err, "Accept error: {s}", .{@errorName(err)});
-                        std.time.sleep(10 * std.time.ns_per_ms);
+                        // Wait a bit longer on errors
+                        self.queue.mutex.lock();
+                        self.queue.not_full.timedWait(&self.queue.mutex, 10 * std.time.ns_per_ms) catch {
+                            self.queue.mutex.unlock();
+                            continue :accept_loop;
+                        };
+                        self.queue.mutex.unlock();
                         continue :accept_loop;
                     },
                     else => {
-                        if (self.shutdown_requested.load(.acquire)) {
-                            break :accept_loop;
-                        }
-                        if (self.socket_closed.load(.acquire)) {
+                        if (self.shutdown_requested.load(.acquire) or
+                            self.socket_closed.load(.acquire))
+                        {
                             break :accept_loop;
                         }
                         return err;
@@ -608,32 +635,66 @@ pub const HttpServer = struct {
         var read_buffer: [1024 * 4]u8 = undefined;
 
         while (!self.shutdown_requested.load(.acquire)) {
-            // Check shutdown flag first
-            if (self.shutdown_requested.load(.acquire)) {
-                break;
-            }
-
             // Try to get a connection from the queue
-            const conn = context.queue.pop() orelse {
-                // No connection, check shutdown more frequently
-                std.time.sleep(1 * std.time.ns_per_ms);
-                continue;
+            const conn = blk: {
+                context.queue.mutex.lock();
+                defer context.queue.mutex.unlock();
+
+                // Check for connections with a timeout
+                const timeout_ns = std.time.ns_per_ms * 1000; // 1000ms timeout
+                const start_time = std.time.nanoTimestamp();
+
+                while (true) {
+                    // Check shutdown before waiting
+                    if (self.shutdown_requested.load(.acquire)) {
+                        break :blk null;
+                    }
+
+                    // Try to get a connection
+                    for (context.queue.connections) |*slot| {
+                        if (slot.*) |conn| {
+                            slot.* = null;
+                            context.queue.used -= 1;
+                            context.queue.not_full.signal();
+                            break :blk conn;
+                        }
+                    }
+
+                    // Calculate remaining timeout
+                    const elapsed = std.time.nanoTimestamp() - start_time;
+                    if (elapsed >= timeout_ns) {
+                        break;
+                    }
+                    const remaining = timeout_ns - @as(u64, @intCast(elapsed));
+
+                    // Wait with timeout
+                    context.queue.not_empty.timedWait(&context.queue.mutex, remaining) catch {
+                        // Timeout occurred
+                        break;
+                    };
+                }
+                break :blk null;
             };
 
-            // Check shutdown before processing
-            if (self.shutdown_requested.load(.acquire)) {
-                conn.stream.close();
-                break;
-            }
+            // If we got a connection, handle it
+            if (conn) |connection| {
+                // Check shutdown before processing
+                if (self.shutdown_requested.load(.acquire)) {
+                    connection.stream.close();
+                    break;
+                }
 
-            // Handle the connection
-            self.handleConnection(conn, &read_buffer, context.config) catch |err| {
-                self.logFmt(.err, "Error handling connection: {s}", .{@errorName(err)});
-            };
+                // Handle the connection
+                self.handleConnection(connection, &read_buffer, context.config) catch |err| {
+                    self.logFmt(.err, "Error handling connection: {s}", .{@errorName(err)});
+                    connection.stream.close();
+                    continue;
+                };
 
-            // Check shutdown after processing
-            if (self.shutdown_requested.load(.acquire)) {
-                break;
+                // Check shutdown after processing
+                if (self.shutdown_requested.load(.acquire)) {
+                    break;
+                }
             }
         }
 
@@ -678,7 +739,14 @@ pub const HttpServer = struct {
             var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
 
-            const uri = try std.Uri.parse(request.head.target);
+            var headers = std.StringHashMap([]const u8).init(arena.allocator());
+            var header_iter = request.iterateHeaders();
+            while (header_iter.next()) |header| {
+                try headers.put(header.name, header.value);
+            }
+            const host = headers.get("host") orelse "localhost:3005";
+            const full_url = try std.fmt.allocPrint(arena.allocator(), "http://{s}{s}", .{ host, request.head.target });
+            const uri = try std.Uri.parse(full_url);
             var map = std.StringHashMap([]const u8).init(arena.allocator());
             defer map.deinit();
 
@@ -696,29 +764,25 @@ pub const HttpServer = struct {
                 .arena = &arena,
                 .params = null,
                 .query_params = if (map.count() > 0) map else null,
+                .headers = headers,
                 .server = self,
             };
 
-            // const route_match = try self.router.match(request.head.target, request.head.method) orelse {
-            //     // No route found, send 404
-            //     if (self.router.not_found_handler) |handler| {
-            //         try handler(&request, &req_ctx);
-            //     } else {
-            //         try request.respond("Not Found\n", .{ .status = .not_found });
-            //     }
-            // };
-
             const route_match = try self.router.match(request.head.target, request.head.method);
-
-            req_ctx.params = route_match.?.params;
-
-            // Record memory before request processing
-            const memory_before = self.gpa.total_requested_bytes;
-            try route_match.?.handler(&request, &req_ctx);
-            const memory_after = self.gpa.total_requested_bytes;
+            var memory_before: usize = 0;
+            var memory_after: usize = 0;
+            if (route_match) |route| {
+                self.logFmt(.debug, "Route matched for: {any} {s}", .{ request.head.method, request.head.target });
+                req_ctx.params = route.params;
+                // Record memory before request processing
+                memory_before = self.gpa.total_requested_bytes;
+                try route.handler(&request, &req_ctx);
+                memory_after = self.gpa.total_requested_bytes;
+            } else {
+                self.logFmt(.debug, "Route not matched", .{});
+            }
 
             arena.deinit();
-
             const request_memory = if (memory_after > memory_before)
                 memory_after - memory_before
             else
@@ -875,6 +939,7 @@ pub const RequestContext = struct {
     arena: *std.heap.ArenaAllocator,
     params: ?std.StringHashMap(PathParam),
     query_params: ?std.StringHashMap([]const u8),
+    headers: std.StringHashMap([]const u8),
     server: *HttpServer,
 
     pub fn deinit(self: *RequestContext) void {
@@ -889,6 +954,10 @@ pub const RequestContext = struct {
             }
             p.deinit();
         }
+        if (self.query_params) |*q| {
+            q.deinit();
+        }
+        self.headers.deinit();
         // self.arena.deinit();
     }
 };
