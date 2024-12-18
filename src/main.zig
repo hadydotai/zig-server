@@ -7,39 +7,42 @@ const PathParam = @import("http_server.zig").PathParam;
 const RequestContext = @import("http_server.zig").RequestContext;
 const Handler = @import("http_server.zig").Handler;
 
-const UserParams = struct {
-    userId: u64,
-};
+const pubkey = @embedFile("pubkey.key");
 
-const PipelineParams = struct {
-    // pipelineId: u64,
-    pipelineId: f32,
-    stageId: []const u8,
-};
+// const UserParams = struct {
+//     userId: u64,
+// };
 
-fn handleUser(request: *std.http.Server.Request, ctx: *RequestContext, params: UserParams) !void {
-    const response = try std.fmt.allocPrint(
-        ctx.arena.allocator(),
-        "User ID: {d}\n",
-        .{params.userId},
-    );
-    try request.respond(response, .{
-        .status = .ok,
-        .keep_alive = request.head.keep_alive,
-    });
-}
+// const PipelineParams = struct {
+//     // pipelineId: u64,
+//     pipelineId: f32,
+//     stageId: []const u8,
+// };
 
-fn handlePipelineStage(request: *std.http.Server.Request, ctx: *RequestContext, params: PipelineParams) !void {
-    const response = try std.fmt.allocPrint(
-        ctx.arena.allocator(),
-        "Pipeline {d}, Stage {s}\n",
-        .{ params.pipelineId, params.stageId },
-    );
-    try request.respond(response, .{
-        .status = .ok,
-        .keep_alive = request.head.keep_alive,
-    });
-}
+// fn handleUser(request: *std.http.Server.Request, ctx: *RequestContext, params: UserParams) !void {
+//     std.debug.print("User ID: {s}\n", .{ctx.params.?.get("userId").?.string});
+//     const response = try std.fmt.allocPrint(
+//         ctx.arena.allocator(),
+//         "User ID: {d}\n",
+//         .{params.userId},
+//     );
+//     try request.respond(response, .{
+//         .status = .ok,
+//         .keep_alive = request.head.keep_alive,
+//     });
+// }
+
+// fn handlePipelineStage(request: *std.http.Server.Request, ctx: *RequestContext, params: PipelineParams) !void {
+//     const response = try std.fmt.allocPrint(
+//         ctx.arena.allocator(),
+//         "Pipeline {d}, Stage {s}\n",
+//         .{ params.pipelineId, params.stageId },
+//     );
+//     try request.respond(response, .{
+//         .status = .ok,
+//         .keep_alive = request.head.keep_alive,
+//     });
+// }
 
 fn handleNotFound(request: *std.http.Server.Request, ctx: *RequestContext) !void {
     _ = ctx;
@@ -49,47 +52,53 @@ fn handleNotFound(request: *std.http.Server.Request, ctx: *RequestContext) !void
     });
 }
 
-fn handleRoot(request: *std.http.Server.Request, ctx: *RequestContext) !void {
-    _ = ctx;
-    try request.respond("Hello World!\n", .{
-        .status = .ok,
-        .keep_alive = request.head.keep_alive,
-    });
-}
+// fn handleRoot(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+//     // const msg = ctx.params.?.get("wildcard").?.string;
+//     // const full_msg = std.fmt.allocPrint(ctx.arena.allocator(), "The message you wrote {s}\n", .{msg}) catch "Hello World!";
+//     // try request.respond(full_msg, .{
+//     //     .status = .ok,
+//     //     .keep_alive = request.head.keep_alive,
+//     // });
+//     _ = ctx;
+//     try request.respond("Hello World!\n", .{
+//         .status = .ok,
+//         .keep_alive = request.head.keep_alive,
+//     });
+// }
 
-fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void {
-    const bodyReader = try request.reader();
-    const body = try bodyReader.readAllAlloc(ctx.arena.allocator(), 1024);
+// fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+//     const bodyReader = try request.reader();
+//     const body = try bodyReader.readAllAlloc(ctx.arena.allocator(), 1024);
 
-    const UserData = struct {
-        name: []const u8,
-        email: []const u8,
-        age: u32,
-    };
+//     const UserData = struct {
+//         name: []const u8,
+//         email: []const u8,
+//         age: u32,
+//     };
 
-    const parsed = try std.json.parseFromSlice(UserData, ctx.arena.allocator(), body, .{});
-    defer parsed.deinit();
+//     const parsed = try std.json.parseFromSlice(UserData, ctx.arena.allocator(), body, .{});
+//     defer parsed.deinit();
 
-    const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Created user: {s} ({s}), age {d}\n", .{
-        parsed.value.name,
-        parsed.value.email,
-        parsed.value.age,
-    });
+//     const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Created user: {s} ({s}), age {d}\n", .{
+//         parsed.value.name,
+//         parsed.value.email,
+//         parsed.value.age,
+//     });
 
-    try request.respond(response, .{
-        .status = .created,
-        .keep_alive = request.head.keep_alive,
-    });
-}
+//     try request.respond(response, .{
+//         .status = .created,
+//         .keep_alive = request.head.keep_alive,
+//     });
+// }
 
-fn handleMetrics(request: *std.http.Server.Request, ctx: *RequestContext) !void {
-    const metrics = http_server.getMetrics(ctx.server);
-    const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Metrics: {}\n", .{metrics});
-    try request.respond(response, .{
-        .status = .ok,
-        .keep_alive = request.head.keep_alive,
-    });
-}
+// fn handleMetrics(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+//     const metrics = http_server.getMetrics(ctx.server);
+//     const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Metrics: {}\n", .{metrics});
+//     try request.respond(response, .{
+//         .status = .ok,
+//         .keep_alive = request.head.keep_alive,
+//     });
+// }
 
 pub fn main() !void {
     if (@import("builtin").os.tag == .linux) {
@@ -110,23 +119,24 @@ pub fn main() !void {
 
     // Define routes
     const routes = [_]Route{
-        Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
-        Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
-        .{
-            .pattern = "/api/users/:userId",
-            .method = .POST,
-            .handler = handleUserPost,
-        },
-        .{
-            .pattern = "/metrics",
-            .method = .GET,
-            .handler = handleMetrics,
-        },
-        .{
-            .pattern = "/*",
-            .method = .GET,
-            .handler = handleRoot,
-        },
+
+        // Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
+        // Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
+        // .{
+        //     .pattern = "/api/users/:userId",
+        //     .method = .POST,
+        //     .handler = handleUserPost,
+        // },
+        // .{
+        //     .pattern = "/metrics",
+        //     .method = .GET,
+        //     .handler = handleMetrics,
+        // },
+        // .{
+        //     .pattern = "/",
+        //     .method = .GET,
+        //     .handler = handleRoot,
+        // },
     };
 
     var server = try HttpServer.init(.{
@@ -134,7 +144,7 @@ pub fn main() !void {
         .routes = &routes,
         .not_found_handler = handleNotFound,
         .log_level = .info,
-        .debug_metrics = true,
+        .debug_metrics = false,
         .max_connections = 128,
         .queue_size = 256,
     });

@@ -299,7 +299,7 @@ pub const HttpServer = struct {
         }
     };
 
-    pub fn init(config: Config) !Self {
+    pub fn init(config: Config) !HttpServer {
         // Allocate GPA on the heap
         const gpa_ptr = try std.heap.page_allocator.create(std.heap.GeneralPurposeAllocator(gpaConfig));
         gpa_ptr.* = std.heap.GeneralPurposeAllocator(gpaConfig){};
@@ -325,7 +325,7 @@ pub const HttpServer = struct {
         // Record base memory after all initial allocations
         const base_memory = gpa_ptr.total_requested_bytes;
 
-        return Self{
+        return HttpServer{
             .address = config.address,
             .max_connections = config.max_connections,
             .queue_size = config.queue_size,
@@ -674,66 +674,58 @@ pub const HttpServer = struct {
             _ = self.stats.total_requests.fetchAdd(1, .monotonic);
             last_activity = std.time.milliTimestamp();
 
-            // Record memory before request processing
-            const memory_before = self.gpa.total_requested_bytes;
-
             // Create arena allocator for this request
             var arena = std.heap.ArenaAllocator.init(self.router.allocator);
             errdefer arena.deinit();
 
             var req_ctx = RequestContext{
-                .arena = arena,
+                .arena = &arena,
                 .params = null,
                 .server = self,
             };
 
-            // Process the request and track memory usage
-            const process_result = blk: {
-                // Find matching route handler
-                const route_match = (try self.router.match(request.head.target, request.head.method)) orelse {
-                    // No route found, send 404
-                    if (self.router.not_found_handler) |handler| {
-                        try handler(&request, &req_ctx);
-                    } else {
-                        try request.respond("Not Found\n", .{ .status = .not_found });
-                    }
-                    break :blk true;
-                };
+            // const route_match = try self.router.match(request.head.target, request.head.method) orelse {
+            //     // No route found, send 404
+            //     if (self.router.not_found_handler) |handler| {
+            //         try handler(&request, &req_ctx);
+            //     } else {
+            //         try request.respond("Not Found\n", .{ .status = .not_found });
+            //     }
+            // };
 
-                // Set the matched params
-                req_ctx.params = route_match.params;
+            const route_match = try self.router.match(request.head.target, request.head.method);
 
-                // Execute the route handler
-                try route_match.handler(&request, &req_ctx);
-                break :blk true;
-            };
+            req_ctx.params = route_match.?.params;
 
-            // Calculate and update memory metrics
-            if (process_result) {
-                const memory_after = self.gpa.total_requested_bytes;
-                const request_memory = if (memory_after > memory_before)
-                    memory_after - memory_before
-                else
-                    0;
+            // Record memory before request processing
+            const memory_before = self.gpa.total_requested_bytes;
+            try route_match.?.handler(&request, &req_ctx);
+            const memory_after = self.gpa.total_requested_bytes;
 
-                // Update peak request memory if this request used more
-                var current_peak = self.stats.peak_request_memory.load(.monotonic);
-                while (request_memory > current_peak) {
-                    if (self.stats.peak_request_memory.cmpxchgStrong(
-                        current_peak,
-                        request_memory,
-                        .monotonic,
-                        .monotonic,
-                    )) |new_peak| {
-                        current_peak = new_peak;
-                    } else break;
-                }
+            arena.deinit();
 
-                // Add to total request memory
-                _ = self.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
+            const request_memory = if (memory_after > memory_before)
+                memory_after - memory_before
+            else
+                0;
 
-                self.logFmt(.debug, "Request memory: {d} bytes (peak: {d} bytes)", .{ request_memory, self.stats.peak_request_memory.load(.monotonic) });
+            // Update peak request memory if this request used more
+            var current_peak = self.stats.peak_request_memory.load(.monotonic);
+            while (request_memory > current_peak) {
+                if (self.stats.peak_request_memory.cmpxchgStrong(
+                    current_peak,
+                    request_memory,
+                    .monotonic,
+                    .monotonic,
+                )) |new_peak| {
+                    current_peak = new_peak;
+                } else break;
             }
+
+            // Add to total request memory
+            _ = self.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
+
+            self.logFmt(.debug, "Request memory: {d} bytes (peak: {d} bytes)", .{ request_memory, self.stats.peak_request_memory.load(.monotonic) });
 
             // Clean up request context
             if (req_ctx.params) |*p| {
@@ -746,8 +738,6 @@ pub const HttpServer = struct {
                 }
                 p.deinit();
             }
-            arena.deinit();
-
             if (!request.head.keep_alive) break;
         }
     }
@@ -790,10 +780,10 @@ pub const HttpServer = struct {
                     "├─ " ++ "Queue: {d}/{d} used ({d:.1}% full)" ++ "\n" ++
                     "├─ " ++ red ++ "Dropped: {d} connections" ++ reset_color ++ "\n" ++
                     "└─ " ++ "Memory:\n" ++
-                    "    ├─ Base Allocated: {:.2}MB\n" ++
-                    "    ├─ Request Memory: {:.2}MB\n" ++
-                    "    ├─ Peak Request: {:.2}KB\n" ++
-                    "    └─ Avg Request: {:.2}KB\n",
+                    "    ├─ Base Allocated: {d:.2}KB\n" ++
+                    "    ├─ Request Memory: {d:.2}KB\n" ++
+                    "    ├─ Peak Request: {d:.2}KB\n" ++
+                    "    └─ Avg Request: {d:.2}KB\n",
                 .{
                     metrics.uptime_seconds,
                     metrics.active_connections,
@@ -867,7 +857,7 @@ pub fn getMetrics(self: *HttpServer) struct {
 }
 
 pub const RequestContext = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: *std.heap.ArenaAllocator,
     params: ?std.StringHashMap(PathParam),
     server: *HttpServer,
 
@@ -883,7 +873,7 @@ pub const RequestContext = struct {
             }
             p.deinit();
         }
-        self.arena.deinit();
+        // self.arena.deinit();
     }
 };
 
@@ -940,67 +930,84 @@ fn parseParam(comptime T: type, value: []const u8) ParamError!T {
     }
 }
 
-fn makeWrappedHandler(comptime Params: type, comptime pattern: []const u8, comptime handler: HandlerFn(Params)) type {
-    return struct {
-        pub fn wrapped(request: *std.http.Server.Request, req_ctx: *RequestContext) anyerror!void {
-            const params = buildParams(Params, pattern, request.head.target) catch |err| {
-                switch (err) {
-                    error.InvalidType, error.InvalidValue => {
-                        if (last_param_error) |info| {
-                            const msg = std.fmt.allocPrint(
-                                req_ctx.arena.allocator(),
-                                "Invalid parameter - expected: {s}, received: {s}\n",
-                                .{ info.expected, info.received },
-                            ) catch "couldn't parse parameter";
+// fn WrappedHandler(comptime Params: type, comptime pattern: []const u8, comptime handler: HandlerFn(Params)) type {
+//     return struct {
+//         pub fn wrapped(request: *std.http.Server.Request, req_ctx: *RequestContext) anyerror!void {
+//             const params = buildParams(Params, pattern, request.head.target) catch |err| {
+//                 switch (err) {
+//                     error.InvalidType, error.InvalidValue => {
+//                         if (last_param_error) |info| {
+//                             const msg = std.fmt.allocPrint(
+//                                 req_ctx.arena.allocator(),
+//                                 "Invalid parameter - expected: {s}, received: {s}\n",
+//                                 .{ info.expected, info.received },
+//                             ) catch "couldn't parse parameter";
 
-                            try request.respond(msg, .{
-                                .status = .bad_request,
-                                .keep_alive = request.head.keep_alive,
-                            });
-                            return;
-                        }
-                    },
-                    else => return err,
-                }
-                return err;
-            };
-            try handler(request, req_ctx, params);
-        }
-    };
-}
+//                             try request.respond(msg, .{
+//                                 .status = .bad_request,
+//                                 .keep_alive = request.head.keep_alive,
+//                             });
+//                             return;
+//                         }
+//                     },
+//                     else => return err,
+//                 }
+//                 return err;
+//             };
+//             try handler(request, req_ctx, params);
+//         }
+//     };
+// }
 
-pub fn Handler(comptime Params: type, comptime pattern: []const u8) type {
+pub fn Handler(comptime Params: type, pattern: []const u8) type {
     return struct {
-        pub fn init(comptime method: std.http.Method, comptime handler: HandlerFn(Params)) Route {
+        pub fn init(method: std.http.Method, comptime handler: HandlerFn(Params)) Route {
             comptime {
-                const fields = std.meta.fields(Params);
                 var pattern_parts = std.mem.splitScalar(u8, pattern, '/');
-                var param_count: usize = 0;
-
                 while (pattern_parts.next()) |part| {
                     if (part.len > 0 and part[0] == ':') {
                         const param_name = part[1..];
-                        for (fields) |field| {
-                            if (std.mem.eql(u8, field.name, param_name)) {
-                                param_count += 1;
-                                break;
-                            } else {
-                                if (!@hasField(Params, param_name)) {
-                                    @compileError(std.fmt.comptimePrint("Route pattern parameter '{s}' not found in Params type", .{param_name}));
-                                }
-                            }
+                        if (!@hasField(Params, param_name)) {
+                            @compileError(std.fmt.comptimePrint("Route pattern parameter '{s}' not found in Params type", .{param_name}));
                         }
                     }
                 }
-                if (param_count != fields.len) {
-                    @compileError("Route pattern parameters don't match Params type");
-                }
             }
+
+            const wrapped = struct {
+                pub fn wrapped(request: *std.http.Server.Request, req_ctx: *RequestContext) anyerror!void {
+                    const params = buildParams(Params, pattern, request.head.target) catch |err| {
+                        switch (err) {
+                            error.InvalidType, error.InvalidValue => {
+                                if (last_param_error) |info| {
+                                    const msg = std.fmt.allocPrint(
+                                        req_ctx.arena.allocator(),
+                                        "Invalid parameter - expected: {s}, received: {s}\n",
+                                        .{ info.expected, info.received },
+                                    ) catch "couldn't parse parameter";
+
+                                    try request.respond(msg, .{
+                                        .status = .bad_request,
+                                        .keep_alive = request.head.keep_alive,
+                                    });
+                                    return;
+                                }
+                            },
+                            else => return err,
+                        }
+                        return err;
+                    };
+
+                    try handler(request, req_ctx, params);
+                }
+            };
+            // _ = wrapped;
 
             return Route{
                 .pattern = pattern,
                 .method = method,
-                .handler = makeWrappedHandler(Params, pattern, handler).wrapped,
+                // .handler = WrappedHandler(Params, pattern, handler).wrapped,
+                .handler = wrapped.wrapped,
             };
         }
     };
