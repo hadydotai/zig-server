@@ -1,4 +1,4 @@
-// File Copied: https://github.com/leroyce/zig-jwt/blob/master/src/jwt.zig
+// File Copied: https://github.com/leroycep/zig-jwt/blob/master/jwt.zig
 // MIT License
 // Copyright (c) 2021 LeRoyce Pearson
 // Permission is hereby granted, free of charge, to any person obtaining a copy
