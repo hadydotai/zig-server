@@ -6,6 +6,7 @@ const Router = @import("http_server.zig").Router;
 const PathParam = @import("http_server.zig").PathParam;
 const RequestContext = @import("http_server.zig").RequestContext;
 const Handler = @import("http_server.zig").Handler;
+const jwt = @import("jwt.zig");
 
 const pubkey = @embedFile("pubkey.key");
 
@@ -100,6 +101,69 @@ fn handleNotFound(request: *std.http.Server.Request, ctx: *RequestContext) !void
 //     });
 // }
 
+fn handleJwtVerify(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+    const redirect_url = ctx.query_params.?.get("redirect_url").?;
+    try request.respond(redirect_url, .{
+        .status = .found,
+        .keep_alive = request.head.keep_alive,
+        .extra_headers = &[_]std.http.Header{
+            .{
+                .name = "Location",
+                .value = redirect_url,
+            },
+        },
+    });
+}
+
+fn handleJwt(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+    const token = ctx.query_params.?.get("jwt") orelse
+        ctx.query_params.?.get("code") orelse
+        ctx.query_params.?.get("id_token") orelse
+        ctx.query_params.?.get("access_token") orelse {
+        try request.respond("No token provided\n", .{
+            .status = .bad_request,
+            .keep_alive = request.head.keep_alive,
+        });
+        return;
+    };
+
+    const redirect_url = ctx.query_params.?.get("redirect_url") orelse {
+        try request.respond("No redirect URL provided\n", .{
+            .status = .bad_request,
+            .keep_alive = request.head.keep_alive,
+        });
+        return;
+    };
+
+    const JwtData = struct {
+        email: []const u8,
+    };
+    const jwt_data = try jwt.validate(JwtData, ctx.arena.allocator(), .RS256, token, .{});
+    defer jwt_data.deinit();
+
+    // const cookie = std.http.Cookie{
+    //     .name = "jwt",
+    //     .value = token,
+    //     .expires = std.time.unixEpoch + std.time.Duration{ .seconds = 60 * 60 * 24 * 30 },
+    // };
+    const cookie = std.http.Header{
+        .name = "Set-Cookie",
+        .value = "jwt=" ++ token ++ "; Max-Age=3600; Path=/",
+    };
+
+    try request.respond(redirect_url, .{
+        .status = .found,
+        .keep_alive = request.head.keep_alive,
+        .extra_headers = &[_]std.http.Header{
+            cookie,
+            .{
+                .name = "Location",
+                .value = redirect_url,
+            },
+        },
+    });
+}
+
 pub fn main() !void {
     if (@import("builtin").os.tag == .linux) {
         // Setup signal handlers for clean shutdown
@@ -119,7 +183,16 @@ pub fn main() !void {
 
     // Define routes
     const routes = [_]Route{
-
+        .{
+            .pattern = "/_hcms/mem/jwt/verify",
+            .method = .GET,
+            .handler = handleJwtVerify,
+        },
+        .{
+            .pattern = "/_hcms/mem/jwt",
+            .method = .POST,
+            .handler = handleJwt,
+        },
         // Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
         // Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
         // .{
