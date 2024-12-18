@@ -67,30 +67,30 @@ fn handleRoot(request: *std.http.Server.Request, ctx: *RequestContext) !void {
     });
 }
 
-// fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void {
-//     const bodyReader = try request.reader();
-//     const body = try bodyReader.readAllAlloc(ctx.arena.allocator(), 1024);
+fn handleUserPost(request: *std.http.Server.Request, ctx: *RequestContext) !void {
+    const bodyReader = try request.reader();
+    const body = try bodyReader.readAllAlloc(ctx.arena.allocator(), 1024);
 
-//     const UserData = struct {
-//         name: []const u8,
-//         email: []const u8,
-//         age: u32,
-//     };
+    const UserData = struct {
+        name: []const u8,
+        email: []const u8,
+        age: u32,
+    };
 
-//     const parsed = try std.json.parseFromSlice(UserData, ctx.arena.allocator(), body, .{});
-//     defer parsed.deinit();
+    const parsed = try std.json.parseFromSlice(UserData, ctx.arena.allocator(), body, .{});
+    defer parsed.deinit();
 
-//     const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Created user: {s} ({s}), age {d}\n", .{
-//         parsed.value.name,
-//         parsed.value.email,
-//         parsed.value.age,
-//     });
+    const response = try std.fmt.allocPrint(ctx.arena.allocator(), "Created user: {s} ({s}), age {d}\n", .{
+        parsed.value.name,
+        parsed.value.email,
+        parsed.value.age,
+    });
 
-//     try request.respond(response, .{
-//         .status = .created,
-//         .keep_alive = request.head.keep_alive,
-//     });
-// }
+    try request.respond(response, .{
+        .status = .created,
+        .keep_alive = request.head.keep_alive,
+    });
+}
 
 // fn handleMetrics(request: *std.http.Server.Request, ctx: *RequestContext) !void {
 //     const metrics = http_server.getMetrics(ctx.server);
@@ -197,18 +197,19 @@ pub fn main() !void {
             .method = .POST,
             .handler = handleJwt,
         },
+        // Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
+        // Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
+        .{
+            .pattern = "/api/users/:userId",
+            .method = .POST,
+            .handler = handleUserPost,
+        },
         .{
             .pattern = "/",
             .method = .GET,
             .handler = handleRoot,
         },
-        // Handler(UserParams, "/api/users/:userId").init(.GET, handleUser),
-        // Handler(PipelineParams, "/api/pipelines/:pipelineId/stages/:stageId").init(.GET, handlePipelineStage),
-        // .{
-        //     .pattern = "/api/users/:userId",
-        //     .method = .POST,
-        //     .handler = handleUserPost,
-        // },
+
         // .{
         //     .pattern = "/metrics",
         //     .method = .GET,
