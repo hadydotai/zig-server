@@ -195,7 +195,6 @@ pub const HttpServer = struct {
     metrics_thread: ?Thread,
     accept_thread: ?Thread = null,
 
-    // Add GPA reference to track memory
     allocator: std.mem.Allocator,
     gpa: *std.heap.GeneralPurposeAllocator(gpaConfig),
 
@@ -252,7 +251,6 @@ pub const HttpServer = struct {
                     c.stream.close();
                 }
             }
-            // Then free the array
             allocator.free(self.connections);
             self.used = 0;
         }
@@ -340,6 +338,7 @@ pub const HttpServer = struct {
 
         // Record base memory after all initial allocations
         const base_memory = gpa_ptr.total_requested_bytes;
+        std.debug.print("Base memory: {d} bytes\n", .{base_memory});
 
         return HttpServer{
             .address = config.address,
@@ -642,7 +641,7 @@ pub const HttpServer = struct {
 
                 // Check for connections with a timeout
                 const timeout_ns = std.time.ns_per_ms * 1000; // 1000ms timeout
-                const start_time = std.time.nanoTimestamp();
+                const conn_start_time = std.time.nanoTimestamp();
 
                 while (true) {
                     // Check shutdown before waiting
@@ -661,7 +660,7 @@ pub const HttpServer = struct {
                     }
 
                     // Calculate remaining timeout
-                    const elapsed = std.time.nanoTimestamp() - start_time;
+                    const elapsed = std.time.nanoTimestamp() - conn_start_time;
                     if (elapsed >= timeout_ns) {
                         break;
                     }
@@ -687,7 +686,6 @@ pub const HttpServer = struct {
                 // Handle the connection
                 self.handleConnection(connection, &read_buffer, context.config) catch |err| {
                     self.logFmt(.err, "Error handling connection: {s}", .{@errorName(err)});
-                    connection.stream.close();
                     continue;
                 };
 
@@ -769,11 +767,13 @@ pub const HttpServer = struct {
             };
 
             const route_match = try self.router.match(request.head.target, request.head.method);
+
             var memory_before: usize = 0;
             var memory_after: usize = 0;
             if (route_match) |route| {
                 self.logFmt(.debug, "Route matched for: {any} {s}", .{ request.head.method, request.head.target });
                 req_ctx.params = route.params;
+
                 // Record memory before request processing
                 memory_before = self.gpa.total_requested_bytes;
                 try route.handler(&request, &req_ctx);
@@ -783,6 +783,7 @@ pub const HttpServer = struct {
             }
 
             arena.deinit();
+
             const request_memory = if (memory_after > memory_before)
                 memory_after - memory_before
             else
@@ -833,8 +834,10 @@ pub const HttpServer = struct {
         while (!server.shutdown_requested.load(.acquire)) {
             const metrics = getMetrics(server);
             const total_bytes = server.gpa.total_requested_bytes;
+            std.debug.print("Total bytes in metrics thread: {d} bytes\n", .{total_bytes});
+
             const base_memory = server.stats.base_memory.load(.monotonic);
-            const request_memory = total_bytes - base_memory;
+            std.debug.print("Base memory in metrics thread: {d} bytes\n", .{base_memory});
             const total_requests = metrics.total_requests;
             const total_request_memory = metrics.total_request_memory;
             const peak_request_memory = metrics.peak_request_memory;
@@ -860,7 +863,6 @@ pub const HttpServer = struct {
                     "├─ " ++ red ++ "Dropped: {d} connections" ++ reset_color ++ "\n" ++
                     "└─ " ++ "Memory:\n" ++
                     "    ├─ Base Allocated: {d:.2}KB\n" ++
-                    "    ├─ Request Memory: {d:.2}KB\n" ++
                     "    ├─ Peak Request: {d:.2}KB\n" ++
                     "    └─ Avg Request: {d:.2}KB\n",
                 .{
@@ -873,7 +875,6 @@ pub const HttpServer = struct {
                     @as(f64, @floatFromInt(queue_used)) / @as(f64, @floatFromInt(queue_size)) * 100.0,
                     total_dropped,
                     @as(f64, @floatFromInt(base_memory)) / 1024.0 / 1024.0,
-                    @as(f64, @floatFromInt(request_memory)) / 1024.0 / 1024.0,
                     @as(f64, @floatFromInt(peak_request_memory)) / 1024.0,
                     avg_request_memory / 1024.0,
                 },
