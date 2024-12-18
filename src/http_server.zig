@@ -29,6 +29,7 @@ pub const ServerStats = struct {
     bytes_sent: std.atomic.Value(u64),
     bytes_received: std.atomic.Value(u64),
     total_request_memory: std.atomic.Value(usize),
+    peak_request_memory: std.atomic.Value(usize),
     base_memory: std.atomic.Value(usize),
 };
 
@@ -66,7 +67,7 @@ pub const Router = struct {
     pub fn match(self: *const Router, path: []const u8, method: std.http.Method) !?RouteMatch {
         var params = std.StringHashMap(PathParam).init(self.allocator);
         errdefer {
-            // Free any allocated parameter values
+            // Free any allocated parameter values and their storage
             var param_iter = params.iterator();
             while (param_iter.next()) |entry| {
                 switch (entry.value_ptr.*) {
@@ -80,13 +81,7 @@ pub const Router = struct {
         for (self.routes) |route| {
             if (route.method != method) continue;
 
-            if (try matchPattern(self.allocator, route.pattern, path, &params)) {
-                return RouteMatch{
-                    .handler = route.handler,
-                    .params = params,
-                };
-            }
-            // Clear any allocated parameters before trying next route
+            // Clear any previous parameters before trying this route
             var param_iter = params.iterator();
             while (param_iter.next()) |entry| {
                 switch (entry.value_ptr.*) {
@@ -94,9 +89,17 @@ pub const Router = struct {
                     else => {},
                 }
             }
-            params.clearRetainingCapacity();
+            params.clearAndFree();
+
+            if (try matchPattern(self.allocator, route.pattern, path, &params)) {
+                return RouteMatch{
+                    .handler = route.handler,
+                    .params = params,
+                };
+            }
         }
 
+        // Clean up params if no match found
         params.deinit();
         return if (self.not_found_handler) |handler|
             RouteMatch{
@@ -126,16 +129,34 @@ pub const Router = struct {
             if (pattern_part.len > 0 and pattern_part[0] == ':') {
                 // This is a named parameter
                 const param_name = pattern_part[1..];
-                try params.put(param_name, .{ .string = try allocator.dupe(u8, path_part) });
+                const duped_path = try allocator.dupe(u8, path_part);
+                errdefer allocator.free(duped_path);
+
+                // If we fail to put the parameter, free the allocated memory
+                params.put(param_name, .{ .string = duped_path }) catch |err| {
+                    allocator.free(duped_path);
+                    return err;
+                };
             } else if (pattern_part.len > 0 and pattern_part[0] == '*') {
                 // This is a wildcard parameter
                 const param_name = if (pattern_part.len > 1) pattern_part[1..] else "wildcard";
-                const remaining_path = try std.mem.join(allocator, "/", &.{ path_part, path_parts.rest() });
-                errdefer allocator.free(remaining_path);
+
+                // Get the rest of the path
+                const rest = path_parts.rest();
+                var full_path: []u8 = undefined;
+
+                if (rest.len > 0) {
+                    // Only join if there's more path to include
+                    full_path = try std.mem.join(allocator, "/", &.{ path_part, rest });
+                } else {
+                    // Just duplicate the current path part if it's the end
+                    full_path = try allocator.dupe(u8, path_part);
+                }
+                errdefer allocator.free(full_path);
 
                 // If we fail to put the parameter, free the allocated memory
-                params.put(param_name, .{ .string = remaining_path }) catch |err| {
-                    allocator.free(remaining_path);
+                params.put(param_name, .{ .string = full_path }) catch |err| {
+                    allocator.free(full_path);
                     return err;
                 };
                 return true;
@@ -319,6 +340,7 @@ pub const HttpServer = struct {
                 .bytes_sent = std.atomic.Value(u64).init(0),
                 .bytes_received = std.atomic.Value(u64).init(0),
                 .total_request_memory = std.atomic.Value(usize).init(0),
+                .peak_request_memory = std.atomic.Value(usize).init(0),
                 .base_memory = std.atomic.Value(usize).init(base_memory),
             },
             .log_level = config.log_level,
@@ -652,34 +674,79 @@ pub const HttpServer = struct {
             _ = self.stats.total_requests.fetchAdd(1, .monotonic);
             last_activity = std.time.milliTimestamp();
 
+            // Record memory before request processing
+            const memory_before = self.gpa.total_requested_bytes;
+
             // Create arena allocator for this request
             var arena = std.heap.ArenaAllocator.init(self.router.allocator);
-            defer arena.deinit();
+            errdefer arena.deinit();
 
             var req_ctx = RequestContext{
                 .arena = arena,
                 .params = null,
                 .server = self,
             };
-            defer req_ctx.deinit();
 
-            // Find matching route handler
-            const route_match = (try self.router.match(request.head.target, request.head.method)) orelse {
-                // No route found, send 404
-                if (self.router.not_found_handler) |handler| {
-                    try handler(&request, &req_ctx);
-                } else {
-                    try request.respond("Not Found\n", .{ .status = .not_found });
-                }
-                if (!request.head.keep_alive) break;
-                continue;
+            // Process the request and track memory usage
+            const process_result = blk: {
+                // Find matching route handler
+                const route_match = (try self.router.match(request.head.target, request.head.method)) orelse {
+                    // No route found, send 404
+                    if (self.router.not_found_handler) |handler| {
+                        try handler(&request, &req_ctx);
+                    } else {
+                        try request.respond("Not Found\n", .{ .status = .not_found });
+                    }
+                    break :blk true;
+                };
+
+                // Set the matched params
+                req_ctx.params = route_match.params;
+
+                // Execute the route handler
+                try route_match.handler(&request, &req_ctx);
+                break :blk true;
             };
 
-            // Set the matched params
-            req_ctx.params = route_match.params;
+            // Calculate and update memory metrics
+            if (process_result) {
+                const memory_after = self.gpa.total_requested_bytes;
+                const request_memory = if (memory_after > memory_before)
+                    memory_after - memory_before
+                else
+                    0;
 
-            // Execute the route handler
-            try route_match.handler(&request, &req_ctx);
+                // Update peak request memory if this request used more
+                var current_peak = self.stats.peak_request_memory.load(.monotonic);
+                while (request_memory > current_peak) {
+                    if (self.stats.peak_request_memory.cmpxchgStrong(
+                        current_peak,
+                        request_memory,
+                        .monotonic,
+                        .monotonic,
+                    )) |new_peak| {
+                        current_peak = new_peak;
+                    } else break;
+                }
+
+                // Add to total request memory
+                _ = self.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
+
+                self.logFmt(.debug, "Request memory: {d} bytes (peak: {d} bytes)", .{ request_memory, self.stats.peak_request_memory.load(.monotonic) });
+            }
+
+            // Clean up request context
+            if (req_ctx.params) |*p| {
+                var param_iter = p.iterator();
+                while (param_iter.next()) |entry| {
+                    switch (entry.value_ptr.*) {
+                        .string => |str| self.router.allocator.free(str),
+                        else => {},
+                    }
+                }
+                p.deinit();
+            }
+            arena.deinit();
 
             if (!request.head.keep_alive) break;
         }
@@ -700,8 +767,10 @@ pub const HttpServer = struct {
             const base_memory = server.stats.base_memory.load(.monotonic);
             const request_memory = total_bytes - base_memory;
             const total_requests = metrics.total_requests;
+            const total_request_memory = metrics.total_request_memory;
+            const peak_request_memory = metrics.peak_request_memory;
             const avg_request_memory = if (total_requests > 0)
-                @as(f64, @floatFromInt(metrics.total_request_memory)) / @as(f64, @floatFromInt(total_requests))
+                @as(f64, @floatFromInt(total_request_memory)) / @as(f64, @floatFromInt(total_requests))
             else
                 0;
 
@@ -723,7 +792,8 @@ pub const HttpServer = struct {
                     "└─ " ++ "Memory:\n" ++
                     "    ├─ Base Allocated: {:.2}MB\n" ++
                     "    ├─ Request Memory: {:.2}MB\n" ++
-                    "    └─ Avg Request Memory: {:.2}KB\n",
+                    "    ├─ Peak Request: {:.2}KB\n" ++
+                    "    └─ Avg Request: {:.2}KB\n",
                 .{
                     metrics.uptime_seconds,
                     metrics.active_connections,
@@ -735,6 +805,7 @@ pub const HttpServer = struct {
                     total_dropped,
                     @as(f64, @floatFromInt(base_memory)) / 1024.0 / 1024.0,
                     @as(f64, @floatFromInt(request_memory)) / 1024.0 / 1024.0,
+                    @as(f64, @floatFromInt(peak_request_memory)) / 1024.0,
                     avg_request_memory / 1024.0,
                 },
             );
@@ -771,6 +842,7 @@ pub fn getMetrics(self: *HttpServer) struct {
     bytes_sent: u64,
     bytes_received: u64,
     total_request_memory: usize,
+    peak_request_memory: usize,
 } {
     const now = std.time.milliTimestamp();
     const uptime = now - self.start_time;
@@ -790,6 +862,7 @@ pub fn getMetrics(self: *HttpServer) struct {
         .bytes_sent = self.stats.bytes_sent.load(.monotonic),
         .bytes_received = self.stats.bytes_received.load(.monotonic),
         .total_request_memory = self.stats.total_request_memory.load(.monotonic),
+        .peak_request_memory = self.stats.peak_request_memory.load(.monotonic),
     };
 }
 
@@ -799,10 +872,6 @@ pub const RequestContext = struct {
     server: *HttpServer,
 
     pub fn deinit(self: *RequestContext) void {
-        // Track memory used by this request before freeing
-        const request_memory = self.arena.queryCapacity();
-        _ = self.server.stats.total_request_memory.fetchAdd(request_memory, .monotonic);
-
         if (self.params) |*p| {
             // Free any allocated parameter values
             var param_iter = p.iterator();
