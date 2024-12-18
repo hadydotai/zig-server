@@ -675,12 +675,27 @@ pub const HttpServer = struct {
             last_activity = std.time.milliTimestamp();
 
             // Create arena allocator for this request
-            var arena = std.heap.ArenaAllocator.init(self.router.allocator);
+            var arena = std.heap.ArenaAllocator.init(self.allocator);
             errdefer arena.deinit();
+
+            const uri = try std.Uri.parse(request.head.target);
+            var map = std.StringHashMap([]const u8).init(arena.allocator());
+            defer map.deinit();
+
+            if (uri.query) |q| {
+                var it = std.mem.splitScalar(u8, q.percent_encoded, '&');
+                while (it.next()) |pair| {
+                    var kv = std.mem.splitScalar(u8, pair, '=');
+                    const key = kv.next() orelse continue;
+                    const value = kv.next() orelse continue;
+                    try map.put(key, value);
+                }
+            }
 
             var req_ctx = RequestContext{
                 .arena = &arena,
                 .params = null,
+                .query_params = if (map.count() > 0) map else null,
                 .server = self,
             };
 
@@ -859,6 +874,7 @@ pub fn getMetrics(self: *HttpServer) struct {
 pub const RequestContext = struct {
     arena: *std.heap.ArenaAllocator,
     params: ?std.StringHashMap(PathParam),
+    query_params: ?std.StringHashMap([]const u8),
     server: *HttpServer,
 
     pub fn deinit(self: *RequestContext) void {
