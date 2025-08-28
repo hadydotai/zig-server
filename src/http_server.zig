@@ -685,6 +685,7 @@ pub const HttpServer = struct {
 
                 // Handle the connection
                 self.handleConnection(connection, &read_buffer, context.config) catch |err| {
+                    _ = self.stats.failed_requests.fetchAdd(1, .monotonic);
                     self.logFmt(.err, "Error handling connection: {s}", .{@errorName(err)});
                     continue;
                 };
