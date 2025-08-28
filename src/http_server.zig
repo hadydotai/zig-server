@@ -398,7 +398,7 @@ pub const HttpServer = struct {
     }
 
     pub fn start(self: *Self) !void {
-        self.logFmt(.info, "HTTP server listening on {}", .{self.address});
+        self.logFmt(.info, "HTTP server listening on {d}", .{self.address.getPort()});
         self.start_time = std.time.milliTimestamp();
 
         // Start metrics thread if in debug mode
@@ -422,7 +422,7 @@ pub const HttpServer = struct {
 
         // Wait for shutdown signal
         while (!self.shutdown_requested.load(.acquire)) {
-            std.time.sleep(100 * std.time.ns_per_ms);
+            std.Thread.sleep(100 * std.time.ns_per_ms);
         }
     }
 
@@ -558,7 +558,7 @@ pub const HttpServer = struct {
         self.logFmt(.debug, "Shutdown requested...", .{});
 
         // Small delay to let threads notice shutdown request
-        std.time.sleep(10 * std.time.ns_per_ms);
+        std.Thread.sleep(10 * std.time.ns_per_ms);
 
         // Close socket to interrupt accept - do this in a safe way
         if (!self.socket_closed.load(.acquire)) {
@@ -582,14 +582,14 @@ pub const HttpServer = struct {
         }
 
         // Another small delay to let accept thread finish
-        std.time.sleep(10 * std.time.ns_per_ms);
+        std.Thread.sleep(10 * std.time.ns_per_ms);
 
         // Close all connections in the queue
         self.logFmt(.debug, "Closing queued connections...", .{});
         self.queue.closeAll();
 
         // Small delay to let connections close
-        std.time.sleep(10 * std.time.ns_per_ms);
+        std.Thread.sleep(10 * std.time.ns_per_ms);
 
         // Only join threads once
         if (!self.thread_joined.swap(true, .acquire)) {
@@ -598,7 +598,7 @@ pub const HttpServer = struct {
             self.stats.active_connections.store(0, .release);
 
             // Small delay to let connections finish cleanup
-            std.time.sleep(10 * std.time.ns_per_ms);
+            std.Thread.sleep(10 * std.time.ns_per_ms);
 
             // Join metrics thread first since it's independent
             if (self.metrics_thread) |thread| {
@@ -853,7 +853,11 @@ pub const HttpServer = struct {
             const total_dropped = server.queue.total_dropped.load(.monotonic);
             server.queue.mutex.unlock();
 
-            try std.io.getStdOut().writer().print(
+            // Zig 0.15: File.writer requires a user buffer
+            var out_buf: [4096]u8 = undefined;
+            var stdout_writer = std.fs.File.stdout().writer(&out_buf);
+            const out = &stdout_writer.interface;
+            try out.print(
                 clear_screen ++
                     bold ++ "Server Metrics:" ++ reset_color ++ "\n" ++
                     "├─ " ++ green ++ "Uptime: {d}s" ++ reset_color ++ "\n" ++
@@ -879,11 +883,12 @@ pub const HttpServer = struct {
                     avg_request_memory / 1024.0,
                 },
             );
+            try out.flush();
 
             // Check shutdown flag more frequently
             var i: usize = 0;
             while (i < 10 and !server.shutdown_requested.load(.acquire)) : (i += 1) {
-                std.time.sleep(100 * std.time.ns_per_ms);
+                std.Thread.sleep(100 * std.time.ns_per_ms);
             }
         }
         std.debug.print("Metrics thread exiting\n", .{});
