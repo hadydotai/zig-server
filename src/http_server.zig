@@ -735,7 +735,8 @@ pub const HttpServer = struct {
 
             // Create arena allocator for this request
             var arena = std.heap.ArenaAllocator.init(self.allocator);
-            errdefer arena.deinit();
+            // Ensure arena is freed after all per-request structures
+            defer arena.deinit();
 
             var headers = std.StringHashMap([]const u8).init(arena.allocator());
             var header_iter = request.iterateHeaders();
@@ -746,6 +747,7 @@ pub const HttpServer = struct {
             const full_url = try std.fmt.allocPrint(arena.allocator(), "http://{s}{s}", .{ host, request.head.target });
             const uri = try std.Uri.parse(full_url);
             var map = std.StringHashMap([]const u8).init(arena.allocator());
+            // Deinit the map (which uses arena allocator) before freeing the arena
             defer map.deinit();
 
             if (uri.query) |q| {
@@ -782,7 +784,7 @@ pub const HttpServer = struct {
                 self.logFmt(.debug, "Route not matched", .{});
             }
 
-            arena.deinit();
+            // arena.deinit() happens via defer after map.deinit()
 
             const request_memory = if (memory_after > memory_before)
                 memory_after - memory_before
