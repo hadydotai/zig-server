@@ -143,11 +143,6 @@ fn handleJwt(request: *std.http.Server.Request, ctx: *RequestContext) !void {
     });
     defer jwt_data.deinit();
 
-    // const cookie = std.http.Cookie{
-    //     .name = "jwt",
-    //     .value = token,
-    //     .expires = std.time.unixEpoch + std.time.Duration{ .seconds = 60 * 60 * 24 * 30 },
-    // };
     const cookie_body = std.fmt.allocPrint(ctx.arena.allocator(), "jwt={s}; Max-Age=3600; Path=/", .{token}) catch "jwt=; Max-Age=3600; Path=/";
 
     const cookie = std.http.Header{
@@ -173,7 +168,7 @@ pub fn main() !void {
         // Setup signal handlers for clean shutdown
         const sigint = std.os.linux.Sigaction{
             .handler = .{ .handler = signalHandler },
-            .mask = std.os.linux.empty_sigset,
+            .mask = std.os.linux.sigemptyset(),
             .flags = 0,
         };
         const result = std.os.linux.sigaction(std.os.linux.SIG.INT, &sigint, null);
@@ -243,7 +238,7 @@ pub fn main() !void {
 
 var server_ref: ?*HttpServer = null;
 
-fn signalHandler(sig: c_int) callconv(.C) void {
+fn signalHandler(sig: c_int) callconv(.c) void {
     std.debug.print("\nReceived signal {d}, shutting down...\n", .{sig});
     if (server_ref) |server| {
         server.shutdown();
